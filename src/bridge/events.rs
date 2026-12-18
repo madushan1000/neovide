@@ -181,6 +181,30 @@ pub enum EditorMode {
 /// Deserialized representations of [UI events] sent by the neovim process.
 ///
 /// [UI events]: https://neovim.io/doc/user/ui.html
+/// Layout requests from Neovim, sent only to a UI that owns the layout
+/// (`ext_windows`); see `:help ui-ext-windows`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowLayoutRequest {
+    /// A split created window `win2` (grid `grid2`) from `win1` (grid `grid1`).
+    /// `flags` is where it was asked to go: 0=below, 1=above, 2=right, 3=left.
+    Split { grid1: u64, win1: u64, grid2: u64, win2: u64, flags: u64 },
+    /// Neovim proposes this size for a window; the client may ignore it.
+    Resize { grid: u64, window: u64, width: u64, height: u64 },
+    /// Neovim would have equalized the window sizes.
+    ResizeEqual,
+    /// A window was asked to move to an edge: 0=below, 1=above, 2=right, 3=left.
+    Move { grid: u64, window: u64, flags: u64 },
+    /// A window was asked to exchange places with another one.
+    Exchange { grid: u64, window: u64, count: u64 },
+    /// Windows were asked to rotate: `direction` 0=downwards, 1=upwards.
+    Rotate { grid: u64, window: u64, direction: u64, count: u64 },
+    /// The user asked to move the cursor to another window; Neovim has not moved
+    /// it, so the client decides where the focus goes.
+    MoveCursor { direction: u64, count: u64 },
+    /// The visible window set was replaced (a tabpage change).
+    LayoutReset { tabpage: u64 },
+}
+
 #[derive(Clone, Debug, AsRefStr)]
 pub enum RedrawEvent {
     /// Set the window title.
@@ -359,6 +383,9 @@ pub enum RedrawEvent {
     WindowClose {
         grid: u64,
     },
+    /// A layout request from Neovim, sent only to a UI that owns the layout
+    /// (`ext_windows`). These are hints: the client decides what to do with them.
+    WindowLayout(WindowLayoutRequest),
     /// Display messages on `grid`. It can be useful to draw a separator then [msgsep]. The builtin
     /// TUI draws a full line filled with `separator_character` ('fillchars' msgsep field) and
     /// `hl-MsgSeparator` highlight.
@@ -890,6 +917,75 @@ fn parse_grid_scroll(grid_scroll_arguments: Vec<Value>) -> Result<RedrawEvent> {
     })
 }
 
+fn parse_win_split(arguments: Vec<Value>) -> Result<RedrawEvent> {
+    let [grid1, win1, grid2, win2, flags] = extract_values(arguments)?;
+    Ok(RedrawEvent::WindowLayout(WindowLayoutRequest::Split {
+        grid1: parse_u64(grid1)?,
+        win1: parse_handle_u64(win1)?,
+        grid2: parse_u64(grid2)?,
+        win2: parse_handle_u64(win2)?,
+        flags: parse_u64(flags)?,
+    }))
+}
+
+fn parse_win_resize(arguments: Vec<Value>) -> Result<RedrawEvent> {
+    let [grid, window, width, height] = extract_values(arguments)?;
+    Ok(RedrawEvent::WindowLayout(WindowLayoutRequest::Resize {
+        grid: parse_u64(grid)?,
+        window: parse_handle_u64(window)?,
+        width: parse_u64(width)?,
+        height: parse_u64(height)?,
+    }))
+}
+
+fn parse_win_resize_equal(arguments: Vec<Value>) -> Result<RedrawEvent> {
+    let [] = extract_values(arguments)?;
+    Ok(RedrawEvent::WindowLayout(WindowLayoutRequest::ResizeEqual))
+}
+
+fn parse_win_move(arguments: Vec<Value>) -> Result<RedrawEvent> {
+    let [grid, window, flags] = extract_values(arguments)?;
+    Ok(RedrawEvent::WindowLayout(WindowLayoutRequest::Move {
+        grid: parse_u64(grid)?,
+        window: parse_handle_u64(window)?,
+        flags: parse_u64(flags)?,
+    }))
+}
+
+fn parse_win_exchange(arguments: Vec<Value>) -> Result<RedrawEvent> {
+    let [grid, window, count] = extract_values(arguments)?;
+    Ok(RedrawEvent::WindowLayout(WindowLayoutRequest::Exchange {
+        grid: parse_u64(grid)?,
+        window: parse_handle_u64(window)?,
+        count: parse_u64(count)?,
+    }))
+}
+
+fn parse_win_rotate(arguments: Vec<Value>) -> Result<RedrawEvent> {
+    let [grid, window, direction, count] = extract_values(arguments)?;
+    Ok(RedrawEvent::WindowLayout(WindowLayoutRequest::Rotate {
+        grid: parse_u64(grid)?,
+        window: parse_handle_u64(window)?,
+        direction: parse_u64(direction)?,
+        count: parse_u64(count)?,
+    }))
+}
+
+fn parse_win_move_cursor(arguments: Vec<Value>) -> Result<RedrawEvent> {
+    let [direction, count] = extract_values(arguments)?;
+    Ok(RedrawEvent::WindowLayout(WindowLayoutRequest::MoveCursor {
+        direction: parse_u64(direction)?,
+        count: parse_u64(count)?,
+    }))
+}
+
+fn parse_win_layout_reset(arguments: Vec<Value>) -> Result<RedrawEvent> {
+    let [tabpage] = extract_values(arguments)?;
+    Ok(RedrawEvent::WindowLayout(WindowLayoutRequest::LayoutReset {
+        tabpage: parse_handle_u64(tabpage)?,
+    }))
+}
+
 fn parse_win_pos(win_pos_arguments: Vec<Value>) -> Result<RedrawEvent> {
     let [grid, window, start_row, start_column, width, height] = extract_values(win_pos_arguments)?;
 
@@ -1143,6 +1239,14 @@ pub fn parse_redraw_event(event_value: Value) -> Result<Vec<RedrawEvent>> {
             "win_hide" => Some(parse_win_hide(event_parameters)),
             "win_close" => Some(parse_win_close(event_parameters)),
             "msg_set_pos" => Some(parse_msg_set_pos(event_parameters)),
+            "win_split" => Some(parse_win_split(event_parameters)),
+            "win_resize" => Some(parse_win_resize(event_parameters)),
+            "win_resize_equal" => Some(parse_win_resize_equal(event_parameters)),
+            "win_move" => Some(parse_win_move(event_parameters)),
+            "win_exchange" => Some(parse_win_exchange(event_parameters)),
+            "win_rotate" => Some(parse_win_rotate(event_parameters)),
+            "win_move_cursor" => Some(parse_win_move_cursor(event_parameters)),
+            "win_layout_reset" => Some(parse_win_layout_reset(event_parameters)),
             "win_viewport" => Some(parse_win_viewport(event_parameters)),
             "win_viewport_margins" => Some(parse_win_viewport_margins(event_parameters)),
             "cmdline_show" => Some(parse_cmdline_show(event_parameters)),
@@ -1218,8 +1322,76 @@ mod tests {
 
     use super::MessageKind;
     use super::RedrawEvent;
+    use super::WindowLayoutRequest;
     use super::parse_msg_show;
     use super::parse_redraw_event;
+
+    fn layout_event(name: &str, args: Vec<Value>) -> Vec<RedrawEvent> {
+        parse_redraw_event(Value::Array(vec![Value::from(name), Value::Array(args)])).unwrap()
+    }
+
+    #[test]
+    fn parses_window_layout_requests() {
+        assert!(matches!(
+            layout_event(
+                "win_split",
+                vec![
+                    Value::from(3),
+                    Value::from(1001),
+                    Value::from(4),
+                    Value::from(1002),
+                    Value::from(3),
+                ]
+            )
+            .as_slice(),
+            [RedrawEvent::WindowLayout(WindowLayoutRequest::Split {
+                grid1: 3,
+                win1: 1001,
+                grid2: 4,
+                win2: 1002,
+                flags: 3,
+            })]
+        ));
+
+        assert!(matches!(
+            layout_event(
+                "win_resize",
+                vec![Value::from(3), Value::from(1001), Value::from(30), Value::from(20)]
+            )
+            .as_slice(),
+            [RedrawEvent::WindowLayout(WindowLayoutRequest::Resize {
+                grid: 3,
+                window: 1001,
+                width: 30,
+                height: 20,
+            })]
+        ));
+
+        assert!(matches!(
+            layout_event("win_resize_equal", vec![]).as_slice(),
+            [RedrawEvent::WindowLayout(WindowLayoutRequest::ResizeEqual)]
+        ));
+
+        assert!(matches!(
+            layout_event("win_move", vec![Value::from(3), Value::from(1001), Value::from(2)])
+                .as_slice(),
+            [RedrawEvent::WindowLayout(WindowLayoutRequest::Move {
+                grid: 3,
+                window: 1001,
+                flags: 2,
+            })]
+        ));
+
+        assert!(matches!(
+            layout_event("win_move_cursor", vec![Value::from(3), Value::from(1)]).as_slice(),
+            [RedrawEvent::WindowLayout(WindowLayoutRequest::MoveCursor { direction: 3, count: 1 })]
+        ));
+
+        assert!(matches!(
+            layout_event("win_layout_reset", vec![Value::from(2)]).as_slice(),
+            [RedrawEvent::WindowLayout(WindowLayoutRequest::LayoutReset { tabpage: 2 })]
+        ));
+    }
 
     #[test]
     fn connect_ui_event_carries_destination_address() {

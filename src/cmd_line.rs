@@ -92,6 +92,10 @@ pub struct CmdLineSettings {
     #[arg(long = "no-multigrid", env = "NEOVIDE_NO_MULTIGRID", value_parser = FalseyValueParser::new())]
     pub no_multi_grid: bool,
 
+    /// Ask Neovim for client-owned window layout (|ui-ext-windows|). EXPERIMENTAL
+    #[arg(long = "ext-windows", env = "NEOVIDE_EXT_WINDOWS", value_parser = FalseyValueParser::new())]
+    pub ext_windows: bool,
+
     /// Which mouse cursor icon to use
     #[arg(long = "mouse-cursor-icon", env = "NEOVIDE_MOUSE_CURSOR_ICON", default_value = "arrow")]
     pub mouse_cursor_icon: MouseCursorIcon,

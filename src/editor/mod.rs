@@ -2,6 +2,7 @@ mod cursor;
 mod draw_command_batcher;
 mod grid;
 mod intro;
+mod layout;
 #[cfg(target_os = "macos")]
 mod scrollbar;
 mod style;
@@ -575,6 +576,12 @@ impl Editor {
                     window,
                     metadata,
                 );
+            }
+            RedrawEvent::WindowLayout(request) => {
+                // Client-owned layout (`ext_windows`). These are hints from Neovim;
+                // the layout engine consumes them once it exists, so for now just make
+                // the protocol observable.
+                trace!("layout request: {request:?}");
             }
             RedrawEvent::NeovideIntroBannerAllowed(allowed) => {
                 self.intro_message_extender.set_sponsor_allowed(

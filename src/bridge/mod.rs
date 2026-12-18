@@ -329,11 +329,27 @@ async fn create_neovim_session(
     // Triggers loading the user config
 
     let grid_size = grid_size.map_or(DEFAULT_GRID_SIZE, |v| clamped_grid_size(&v));
-    session
+    let mut ui_options = options.to_value_map();
+    if cmdline_settings.ext_windows {
+        // |ui-ext-windows| postdates the `nvim-rs` release Neovide builds against, and
+        // `UiAttachOptions` can only carry options it knows about, so the option is added
+        // to the serialized map here. Attaching with it makes Neovim hand window geometry
+        // to us: it stops reserving rows for chrome and reports layout requests as events.
+        if let Value::Map(ref mut map) = ui_options {
+            map.push((Value::from("ext_windows"), Value::from(true)));
+        }
+    }
+    let attached = session
         .neovim
-        .ui_attach(grid_size.width as i64, grid_size.height as i64, &options)
+        .call(
+            "nvim_ui_attach",
+            call_args!(grid_size.width as i64, grid_size.height as i64, ui_options),
+        )
         .await
         .context("Could not attach ui to neovim process")?;
+    // Nvim reports a refusal (e.g. another UI already owns the layout) as an error value,
+    // so surface it instead of running as an attached-but-not-attached UI.
+    attached.map_err(|err| anyhow::anyhow!("nvim_ui_attach failed: {err}"))?;
 
     #[cfg(target_os = "macos")]
     ui_commands::mark_file_drop_handler_ready();
