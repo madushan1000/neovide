@@ -51,6 +51,20 @@ local result = {
   windows = {},
 }
 
+-- Whether a buffer can be a tab of a group it is not showing.
+--
+-- A buffer exists for more reasons than a file: a directory listing, a terminal, a
+-- `:help` page, a prompt. None of them is something to come back to, and a listing in
+-- particular is a new buffer per directory, so keeping them would grow a blank tab for
+-- every one the window ever looked at. The buffer the window shows is always a tab: it
+-- is what the strip has to say the group is on.
+local function is_file_buffer(buffer)
+  if vim.bo[buffer].buftype ~= '' then
+    return false
+  end
+  return vim.api.nvim_buf_get_name(buffer) ~= '' or vim.bo[buffer].modified
+end
+
 for _, group in ipairs(groups) do
   local window = group.window
 
@@ -61,7 +75,11 @@ for _, group in ipairs(groups) do
     for _, buffer in ipairs(group.buffers or {}) do
       -- `:bd` and `:bw` both leave a buffer behind: the first unlists it, the second wipes
       -- it. A buffer that is neither valid nor listed is not a tab any more.
-      if vim.api.nvim_buf_is_valid(buffer) and vim.bo[buffer].buflisted then
+      if
+        vim.api.nvim_buf_is_valid(buffer)
+        and vim.bo[buffer].buflisted
+        and (buffer == current or is_file_buffer(buffer))
+      then
         buffers[#buffers + 1] = buffer
       end
     end
@@ -85,7 +103,12 @@ for _, group in ipairs(groups) do
       if name == '' then
         name = '[No Name]'
       else
+        -- A directory buffer is named with a separator on the end, which leaves the tail
+        -- empty: the name to show is the directory's own.
         name = vim.fn.fnamemodify(name, ':t')
+        if name == '' then
+          name = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(buffer), ':h:t')
+        end
       end
 
       local loaded = vim.api.nvim_buf_is_loaded(buffer)

@@ -8,6 +8,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use glamour::Size2;
+use log::trace;
 use rustc_hash::FxHashMap;
 use winit::application::ApplicationHandler;
 use winit::error::EventLoopError;
@@ -123,6 +124,22 @@ impl ShouldRender {
 
 const MAX_ANIMATION_DT: f64 = 1.0 / 120.0;
 
+/// How long a window may wait for a frame it asked for before it is asked again.
+///
+/// A render is only ever started from the frame callback the compositor sends for a
+/// requested redraw. A window that is briefly not drawable — covered by another window,
+/// minimized, or a request the compositor coalesced away — may never get that callback,
+/// and everything the window would have drawn waits behind it: its draw commands are
+/// buffered until the frame that never comes, so it keeps showing the last frame it
+/// managed to paint while the rest of the session moves on. Two frames is short enough
+/// that nobody sees it and long enough that a real frame is never double-asked for.
+const STALLED_RENDER: Duration = Duration::from_millis(34);
+
+/// Whether `pending_render` has been waiting long enough to count as lost.
+fn render_is_stalled(now: Instant, pending_render: bool, pending_since: Instant) -> bool {
+    pending_render && now.saturating_duration_since(pending_since) > STALLED_RENDER
+}
+
 struct RenderState {
     previous_frame_start: Instant,
     last_dt: f32,
@@ -130,6 +147,8 @@ struct RenderState {
     num_consecutive_rendered: u32,
     focused: FocusedState,
     pending_render: bool, // we should render as soon as the compositor/vsync allows
+    /// When the frame `pending_render` asked for was requested.
+    pending_since: Instant,
     pending_draw_commands: Vec<Vec<DrawCommand>>,
     animation_start: Instant, // when the last animation started (went from idle to animating)
     animation_time: Duration, // how long the current animation has been simulated, will usually be in the future
@@ -145,6 +164,7 @@ impl RenderState {
             num_consecutive_rendered: 0,
             focused,
             pending_render: false,
+            pending_since: now,
             pending_draw_commands: Vec::new(),
             animation_start: now,
             animation_time: Duration::from_millis(0),
@@ -561,6 +581,7 @@ impl Application {
         if throttled {
             if let Some(state) = self.render_states.get_mut(&window_id) {
                 state.pending_render = true;
+                state.pending_since = Instant::now();
                 tracy_plot!("pending_render", state.pending_render as u8 as f64);
             }
         } else {
@@ -573,6 +594,32 @@ impl Application {
         // We will also animate, but not render when frames are skipped or a bit late, to reduce visual artifacts
         let window_ids: Vec<WindowId> = self.window_wrapper.views.keys().copied().collect();
         let now = Instant::now();
+
+        // A frame the compositor never delivered would otherwise leave the window waiting
+        // for it forever, with every draw command buffered behind it. Let the waiting lapse
+        // and the window is asked again, so what it missed lands instead of being lost.
+        for window_id in &window_ids {
+            // Only when something is waiting behind the missing frame: a window with
+            // nothing buffered loses nothing by waiting longer, and asking again every
+            // turn would spin on a window that cannot draw at all.
+            let stalled = self
+                .render_states
+                .get(window_id)
+                .map(|state| {
+                    !state.pending_draw_commands.is_empty()
+                        && render_is_stalled(now, state.pending_render, state.pending_since)
+                })
+                .unwrap_or(false);
+            if !stalled {
+                continue;
+            }
+            trace!("the frame window {window_id:?} asked for never arrived, asking again");
+            if let Some(state) = self.render_states.get_mut(window_id) {
+                state.pending_render = false;
+                state.should_render = ShouldRender::Immediately;
+            }
+            self.process_buffered_draw_commands(*window_id);
+        }
 
         for window_id in window_ids {
             let skipped_frame = self
@@ -930,6 +977,32 @@ fn next_control_flow_for(deadline: Option<Instant>) -> ControlFlow {
     match deadline {
         Some(deadline) => ControlFlow::WaitUntil(deadline),
         None => ControlFlow::Wait,
+    }
+}
+
+#[cfg(test)]
+mod render_tests {
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use super::STALLED_RENDER;
+    use super::render_is_stalled;
+
+    #[test]
+    fn a_frame_still_in_flight_is_not_asked_for_twice() {
+        let now = Instant::now();
+
+        assert!(!render_is_stalled(now, true, now));
+        assert!(!render_is_stalled(now, true, now - STALLED_RENDER));
+    }
+
+    #[test]
+    fn a_frame_that_never_arrived_is_asked_for_again() {
+        let now = Instant::now();
+
+        assert!(render_is_stalled(now, true, now - STALLED_RENDER - Duration::from_millis(1)));
+        // Nothing is waiting for a frame, so nothing is late.
+        assert!(!render_is_stalled(now, false, now - STALLED_RENDER * 10));
     }
 }
 
