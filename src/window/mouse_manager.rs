@@ -44,6 +44,10 @@ use crate::units::PixelVec;
 use crate::window::WindowSettings;
 use crate::window::keyboard_manager::KeyboardManager;
 
+/// How far apart two clicks on the same statusline can be and still be a double click,
+/// which is what the platform reports as one.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
 fn mouse_button_to_button_text(mouse_button: MouseButton) -> Option<String> {
     match mouse_button {
         MouseButton::Left => Some("left".to_owned()),
@@ -221,6 +225,11 @@ pub struct MouseManager {
     separator_drag: Option<ChromePress>,
     /// The shape last asked for, so a move over the same boundary changes nothing.
     pointer_shape: PointerShape,
+    /// The last click on a statusline, when it happened and which window's it was, so the
+    /// second of a double click can be told from a fresh one.
+    last_statusline_click: Option<(Instant, u64)>,
+    /// Whether the press still open left this OS window, which turns a resize into a move.
+    drag_left_window: bool,
 }
 
 impl MouseManager {
@@ -239,7 +248,27 @@ impl MouseManager {
             message_selection: None,
             separator_drag: None,
             pointer_shape: PointerShape::Configured,
+            last_statusline_click: None,
+            drag_left_window: false,
         }
+    }
+
+    /// The window whose statusline was dragged out of this window, taking the drag with it.
+    ///
+    /// Only a drag that left the window counts: a press that ends inside is a resize or a
+    /// click, and the editor has already been told about it.
+    pub fn take_dropped_window(&mut self) -> Option<u64> {
+        if !self.drag_left_window {
+            return None;
+        }
+        let press = self.separator_drag.take()?;
+        self.drag_left_window = false;
+        self.drag_details = None;
+        self.has_moved = false;
+        if !is_statusline_grid(press.grid) {
+            return None;
+        }
+        press.grid.checked_sub(CHROME_GRID_BASE)
     }
 
     fn request_cursor_visible(&mut self, window: &Window) {
@@ -392,6 +421,16 @@ impl MouseManager {
         // A drag on a separator is the client's: it moves the boundary the separator draws,
         // so it neither reaches Neovim nor takes part in window resolution.
         if let Some(press) = self.separator_drag {
+            if !relative_window_rect.contains(&position) {
+                // The pointer left this OS window: whichever boundary the press started on
+                // stays where it was, and letting go out there carries the window away
+                // instead of resizing it.
+                self.drag_left_window = true;
+                return MessageSelectionEvent::Outside;
+            }
+            // The pointer came back into the window the press started in: letting go now
+            // ends a resize that went out and returned, so there is nothing to carry away.
+            self.drag_left_window = false;
             let scale = *editor_state.grid_scale;
             let here: GridPos<f32> = position / scale;
             let there: GridPos<f32> = press.position / scale;
@@ -574,11 +613,22 @@ impl MouseManager {
                 grid: details.id,
                 origin: details.region.min,
             });
+            self.drag_left_window = false;
             // The strip under the press decides what moves, so the drag cannot jump to
             // another boundary halfway through.
             neovim_handler.send_redraw_event(RedrawEvent::GutterDrag(GutterDrag::Press { cell }));
         } else if let Some(press) = self.separator_drag.take() {
             neovim_handler.send_redraw_event(RedrawEvent::GutterDrag(GutterDrag::Release));
+
+            // A press that ends inside is a resize or a click, as before. One that comes
+            // back here having left the window is finished off by whichever window the
+            // release arrived in, so the resize it had started is dropped with it.
+            if self.drag_left_window {
+                self.drag_left_window = false;
+                self.drag_details = None;
+                self.has_moved = false;
+                return;
+            }
 
             // A press that ends where it started is a click, not a drag. Only a statusline
             // has anything to report: `%@` items in 'statusline' run from it.
@@ -586,15 +636,29 @@ impl MouseManager {
                 && is_statusline_grid(press.grid)
                 && let Some(window) = press.grid.checked_sub(CHROME_GRID_BASE)
             {
-                send_ui(
-                    ParallelCommand::StatuslineClick {
-                        window,
-                        column: strip_cell(press.position, press.origin, scale),
-                        button: "left".to_string(),
-                        modifier: editor_state.keyboard_manager.format_modifier_string("", true),
-                    },
-                    neovim_handler,
-                );
+                // The second click on the same statusline takes that window out into one of
+                // its own, which is the gesture a second OS window is reached by. It is not
+                // a click on the statusline any more, so no `%@` item runs.
+                let repeated = self
+                    .last_statusline_click
+                    .is_some_and(|(at, last)| last == window && at.elapsed() < DOUBLE_CLICK);
+                self.last_statusline_click =
+                    if repeated { None } else { Some((Instant::now(), window)) };
+                if repeated {
+                    neovim_handler.request_popout(Some(window));
+                } else {
+                    send_ui(
+                        ParallelCommand::StatuslineClick {
+                            window,
+                            column: strip_cell(press.position, press.origin, scale),
+                            button: "left".to_string(),
+                            modifier: editor_state
+                                .keyboard_manager
+                                .format_modifier_string("", true),
+                        },
+                        neovim_handler,
+                    );
+                }
             }
         }
 
@@ -968,9 +1032,18 @@ impl MouseManager {
         // mid-drag takes the pointer away from the separator: either way the drag ends here,
         // so it cannot carry on with no button held.
         if matches!(event, WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false))
-            && self.separator_drag.take().is_some()
+            && let Some(press) = self.separator_drag.take()
         {
-            neovim_handler.send_redraw_event(RedrawEvent::GutterDrag(GutterDrag::Release));
+            // A statusline let go of outside the window is not finished yet: the release
+            // still arrives here, and says which window it lands on.
+            if matches!(event, WindowEvent::CursorLeft { .. })
+                && self.drag_left_window
+                && is_statusline_grid(press.grid)
+            {
+                self.separator_drag = Some(press);
+            } else {
+                neovim_handler.send_redraw_event(RedrawEvent::GutterDrag(GutterDrag::Release));
+            }
         }
         if matches!(event, WindowEvent::CursorLeft { .. })
             && self.pointer_shape != PointerShape::Configured

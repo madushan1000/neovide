@@ -9,6 +9,8 @@ use std::mem::take;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
 
 use anyhow::Context;
 use approx::AbsDiffEq;
@@ -19,7 +21,9 @@ use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 use winit::dpi;
 use winit::dpi::PhysicalSize;
+use winit::event::ElementState;
 use winit::event::Ime;
+use winit::event::MouseButton;
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::event_loop::EventLoopProxy;
@@ -105,6 +109,11 @@ use crate::window::determine_window_size;
 mod platform;
 
 const GRID_TOLERANCE: f32 = 1e-3;
+
+/// How long a window let go of outside its OS window waits to hear which window it landed
+/// on. The compositor hands the pointer to the window underneath as part of the release, so
+/// this only expires when the drop went nowhere, and a later arrival must not move it.
+const DROP_TIMEOUT: Duration = Duration::from_millis(500);
 
 impl StartupMessageFlush {
     fn into_command(self, messages: Vec<StartupMessage>) -> Option<ParallelCommand> {
@@ -356,6 +365,9 @@ pub struct WinitWindowWrapper {
     /// so moving between windows of one session is not a focus transition and must not
     /// reach `nvim_ui_set_focus`.
     focused_views: FxHashSet<WindowId>,
+    /// A window let go of outside its OS window, and when the question expires, waiting
+    /// for the pointer to say which window it landed on.
+    pending_drop: Option<(u64, Instant)>,
 
     settings: Arc<Settings>,
     clipboard: ClipboardHandle,
@@ -391,6 +403,7 @@ impl WinitWindowWrapper {
             keyboard_manager: KeyboardManager::new(settings.clone()),
             ui_state: UIState::Initing,
             focused_views: Default::default(),
+            pending_drop: None,
             settings: settings.clone(),
             clipboard: clipboard_handle,
             startup_error,
@@ -817,6 +830,11 @@ impl WinitWindowWrapper {
             route.window.with_macos_feature(|feature| feature.refresh_inline_system_tabs());
 
             set_active_route_handler(route.session_id);
+            // The window the user is looking at decides which Neovim window is current, or
+            // typing here would land in a window on the canvas they just left.
+            if let Some(session) = self.session.as_ref() {
+                session.commands.send(EditorCommand::FocusCanvas { canvas: route.canvas });
+            }
             // Another window of this session already had focus: the session never lost it.
             if focused_before {
                 return;
@@ -877,6 +895,15 @@ impl WinitWindowWrapper {
     }
 
     pub fn handle_window_event(&mut self, window_id: WindowId, event: WindowEvent) -> bool {
+        // A drag that left the window it started in is released over another one, and the
+        // platform will not say which: it keeps the pointer grabbed until the release, so
+        // the window underneath only hears about the pointer afterwards.
+        if self.handle_dropped_window(window_id, &event)
+            || self.finish_pending_drop(window_id, &event)
+        {
+            return true;
+        }
+
         // Events can still arrive after the associated window has been torn down.
         let Some(overlay_event) = self.preprocess_window_input(window_id, &event) else {
             return false;
@@ -1567,10 +1594,11 @@ impl WinitWindowWrapper {
     /// The editor owns the layout, so it is told which canvas appeared and that the window
     /// moved; Neovim is then asked to redraw, because the new window's renderer holds none
     /// of the content that was drawn into the old one.
-    pub fn popout_current_window(
+    pub fn popout_window(
         &mut self,
         event_loop: &ActiveEventLoop,
         proxy: &EventLoopProxy<EventPayload>,
+        window: Option<u64>,
     ) {
         let Some(session_id) = self.session.as_ref().map(|session| session.session_id) else {
             return;
@@ -1583,13 +1611,108 @@ impl WinitWindowWrapper {
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        session.commands.send(EditorCommand::MoveCurrentWindowToCanvas(canvas));
+        match window {
+            Some(window) => {
+                session.commands.send(EditorCommand::MoveWindowToCanvas { window, canvas });
+            }
+            None => {
+                session.commands.send(EditorCommand::MoveCurrentWindowToCanvas(canvas));
+            }
+        }
         redraw_everything(&session.neovim_handler);
         // The session already passed `UIState::FirstFrame` with its first window, so the
         // draw path will not show this one: nothing has been drawn into it yet.
         if let Some(view) = self.views.get(&window_id) {
             view.window.winit_window.set_visible(true);
             view.window.winit_window.request_redraw();
+        }
+    }
+
+    /// Takes a window out of the view it was dragged from when the drag is let go.
+    ///
+    /// The press holds an implicit grab, so the release comes back to the view the press
+    /// started in even when the pointer is over another one. Which window the drop lands on
+    /// is therefore not known here: the window is put aside and the next view the pointer
+    /// turns up in finishes the move.
+    /// @return whether this release ended a drag out of this window
+    fn handle_dropped_window(&mut self, window_id: WindowId, event: &WindowEvent) -> bool {
+        let WindowEvent::MouseInput {
+            button: MouseButton::Left,
+            state: ElementState::Released,
+            ..
+        } = event
+        else {
+            return false;
+        };
+        let dragged = self
+            .views
+            .get(&window_id)
+            .and_then(|view| view.window.mouse_manager.borrow_mut().take_dropped_window());
+        let Some(window) = dragged else {
+            return false;
+        };
+        // Which window it lands on is not known yet: the grabbed pointer is still the
+        // release window's, so the one underneath is asked when it next sees the pointer.
+        // Letting go over the desktop says nothing, so the question expires: the handoff
+        // is part of the release, and a pointer arriving long after it is a fresh visit.
+        self.pending_drop = Some((window, Instant::now() + DROP_TIMEOUT));
+        true
+    }
+
+    /// Moves a dropped window to the window the pointer turned up in.
+    ///
+    /// The compositor hands the pointer back once the button is up, so the window under it
+    /// is the one that reports the pointer next. A press anywhere first means the drop went
+    /// nowhere, and is forgotten with it, as is an answer that comes too late.
+    /// @return whether this event finished a drop
+    fn finish_pending_drop(&mut self, window_id: WindowId, event: &WindowEvent) -> bool {
+        let Some((window, deadline)) = self.pending_drop else {
+            return false;
+        };
+        if Instant::now() > deadline {
+            self.pending_drop = None;
+            return false;
+        }
+        match event {
+            WindowEvent::MouseInput { state: ElementState::Pressed, .. } => {
+                self.pending_drop = None;
+                return false;
+            }
+            WindowEvent::CursorEntered { .. } | WindowEvent::CursorMoved { .. } => {}
+            _ => return false,
+        }
+        let Some(canvas) = self.views.get(&window_id).map(|view| view.canvas) else {
+            return false;
+        };
+        self.pending_drop = None;
+        let Some(session) = self.session.as_ref() else {
+            return true;
+        };
+        trace!("window {window} dropped on canvas {canvas}");
+        session.commands.send(EditorCommand::MoveWindowToCanvas { window, canvas });
+        redraw_everything(&session.neovim_handler);
+        if let Some(view) = self.views.get(&window_id) {
+            view.window.winit_window.request_redraw();
+        }
+        true
+    }
+
+    /// Closes the OS window that showed a canvas no window is left on.
+    ///
+    /// There is nothing to merge back: the view lost its last window, so it has nothing to
+    /// draw. The last view is kept, because the session needs a window to draw on.
+    pub fn close_canvas(&mut self, canvas: u64) {
+        if self.views.len() <= 1 {
+            return;
+        }
+        let Some(window_id) = self.window_for_canvas(canvas) else {
+            return;
+        };
+        if let Some(view) = self.views.remove(&window_id) {
+            self.focused_views.remove(&window_id);
+            // The window goes away with the view; its GL context dies with it, which is
+            // safe because every window shares one display and no window owns it.
+            drop(view);
         }
     }
 

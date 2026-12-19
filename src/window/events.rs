@@ -92,8 +92,17 @@ pub enum UserEvent {
     ShowProgressBar {
         update: ProgressBarUpdate,
     },
-    /// Move the window the cursor is in into a new OS window of the same session.
-    PopoutWindow,
+    /// Move a window into a new OS window of the same session.
+    ///
+    /// No window named means the one the cursor is in, which is what the
+    /// `neovide.popout` notification asks for. A gesture names the window it happened on.
+    PopoutWindow {
+        window: Option<u64>,
+    },
+    /// A canvas ran out of windows, so the OS window showing it has nothing left to draw.
+    CanvasEmptied {
+        canvas: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -322,8 +322,12 @@ pub enum EditorCommand {
     SetCanvasSize { canvas: u64, size: Size },
     /// Put the window the cursor is in on `canvas`, out of whichever one it is on now.
     MoveCurrentWindowToCanvas(u64),
+    /// Put `window` on `canvas`, out of whichever one it is on now.
+    MoveWindowToCanvas { window: u64, canvas: u64 },
     /// Every window on `from` moves to `into`, and `from` stops existing.
     MergeCanvas { from: u64, into: u64 },
+    /// The OS window showing `canvas` got the focus, so a window on it should be current.
+    FocusCanvas { canvas: u64 },
 }
 
 /// What the editor thread reads: Neovim's redraw stream, and commands from the client.
@@ -810,11 +814,8 @@ impl Editor {
                     // out a new grid for a window it resized, and reading the canvas off
                     // the grid would pull a window the client moved back to the default
                     // one.
-                    let canvas = self
-                        .canvases
-                        .iter()
-                        .find_map(|(id, canvas)| canvas.layout.holds(window).then_some(*id))
-                        .unwrap_or_else(|| self.canvas_id_of(grid));
+                    let canvas =
+                        self.canvas_holding(window).unwrap_or_else(|| self.canvas_id_of(grid));
                     if !self.canvas_mut(canvas).layout.upsert(window, grid) {
                         debug!("win_pos for unplaced window {window} (grid {grid})");
                     }
@@ -1197,6 +1198,24 @@ impl Editor {
         }
     }
 
+    /// The grid Neovim draws `window` into, if the client has it in a layout.
+    fn grid_of(&self, window: u64) -> Option<u64> {
+        self.canvases
+            .values()
+            .flat_map(|canvas| canvas.layout.leaves())
+            .find(|leaf| leaf.window == window)
+            .map(|leaf| leaf.grid)
+    }
+
+    /// The canvas that shows `window`, if one does.
+    ///
+    /// A canvas is looked up by window rather than by grid: Neovim hands out a new grid
+    /// for a window it resized, and a grid read off the mapping would pull a window the
+    /// client moved back to the canvas it came from.
+    fn canvas_holding(&self, window: u64) -> Option<u64> {
+        self.canvases.iter().find_map(|(id, canvas)| canvas.layout.holds(window).then_some(*id))
+    }
+
     /// Moves the focus one window over, the way `CTRL-W` navigation asks.
     ///
     /// Neovim reports the movement instead of performing it: under a client-owned layout
@@ -1297,7 +1316,31 @@ impl Editor {
         }
         self.canvas_of_grid.insert(grid, canvas);
         self.apply_layout();
+        if self.canvases.get(&from).is_some_and(|state| state.layout.leaves().is_empty()) {
+            self.drop_canvas(from);
+        }
         true
+    }
+
+    /// Removes a canvas no window is left on, and the chrome that was drawn on it.
+    ///
+    /// A canvas is only a tiling area: with nothing tiled on it no OS window can show it,
+    /// so the window layer is told to close the one that did. A canvas whose view is
+    /// already gone, as in a merge, makes that a no-op.
+    fn drop_canvas(&mut self, canvas: u64) {
+        self.canvases.remove(&canvas);
+        self.cmdline_drawn.remove(&canvas);
+        self.cmdline_closing.remove(&canvas);
+        // The strips of this canvas are drawn on it, and every one of them would stay on
+        // screen otherwise: no window is left to repaint it.
+        let separators = self.separator_strips.remove(&canvas).unwrap_or_default();
+        self.close_chrome_strip(cmdline_grid(canvas));
+        self.close_chrome_strip(message_grid(canvas));
+        for index in 0..separators {
+            self.close_chrome_strip(separator_grid(canvas, index));
+        }
+        let payload = EventPayload::for_canvas(UserEvent::CanvasEmptied { canvas }, canvas);
+        let _ = self.event_loop_proxy.send_event(payload);
     }
 
     /// Applies a request from the window layer.
@@ -1312,6 +1355,31 @@ impl Editor {
                     return;
                 };
                 self.move_to_canvas(grid, canvas);
+            }
+            EditorCommand::MoveWindowToCanvas { window, canvas } => {
+                let Some(grid) = self.grid_of(window) else {
+                    return;
+                };
+                self.move_to_canvas(grid, canvas);
+            }
+            EditorCommand::FocusCanvas { canvas } => {
+                let Some(target) =
+                    self.canvases.get(&canvas).and_then(|canvas| canvas.layout.focus_target())
+                else {
+                    return;
+                };
+                let already = self
+                    .current_grid
+                    .and_then(|grid| self.canvases.values().find_map(|c| c.layout.window(grid)))
+                    == Some(target);
+                if already {
+                    return;
+                }
+                let Some(handler) = get_active_handler() else {
+                    return;
+                };
+                trace!("canvas {canvas} took the focus: making window {target} current");
+                send_ui(ParallelCommand::SetCurrentWindow { window: target }, &handler);
             }
             EditorCommand::MergeCanvas { from, into } => {
                 let grids: Vec<(u64, u64)> = self
@@ -1333,17 +1401,7 @@ impl Editor {
                     self.canvas_mut(into).layout.adopt(window, grid);
                     self.canvas_of_grid.insert(grid, into);
                 }
-                self.canvases.remove(&from);
-                self.cmdline_drawn.remove(&from);
-                self.cmdline_closing.remove(&from);
-                // The strips of the canvas that went away are drawn on it, and every one
-                // of them would stay on screen otherwise: no window is left to repaint it.
-                let separators = self.separator_strips.remove(&from).unwrap_or_default();
-                self.close_chrome_strip(cmdline_grid(from));
-                self.close_chrome_strip(message_grid(from));
-                for index in 0..separators {
-                    self.close_chrome_strip(separator_grid(from, index));
-                }
+                self.drop_canvas(from);
                 self.apply_layout();
             }
         }
@@ -2162,6 +2220,15 @@ impl Editor {
         {
             self.current_grid = Some(grid);
             self.current_cell = (grid_left, grid_top);
+            // The canvas showing it remembers it, so that window can be made current again
+            // when its OS window is the one with the focus.
+            if let Some(window) =
+                self.canvases.values().find_map(|canvas| canvas.layout.window(grid))
+                && let Some(canvas) = self.canvas_holding(window)
+                && let Some(canvas) = self.canvases.get_mut(&canvas)
+            {
+                canvas.layout.mark_current(window);
+            }
         }
         let mut window = self.windows.get_mut(&grid);
         if let Some(window) = &mut window

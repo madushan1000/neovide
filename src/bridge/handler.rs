@@ -279,6 +279,15 @@ impl NeovimHandler {
     pub fn send_redraw_event(&self, event: RedrawEvent) {
         let _ = self.redraw_event_sender.send(EditorEvent::Redraw(event));
     }
+
+    /// Asks for a new OS window showing `window`, or the one the cursor is in.
+    pub fn request_popout(&self, window: Option<u64>) {
+        let _ = self
+            .proxy
+            .lock()
+            .unwrap()
+            .send_event(EventPayload::all(crate::window::UserEvent::PopoutWindow { window }));
+    }
 }
 
 impl Handler for NeovimHandler {
@@ -407,11 +416,9 @@ impl Handler for NeovimHandler {
                 None => warn!("neovide.force_click called with invalid arguments: {arguments:?}"),
             },
             "neovide.popout" => {
-                let _ = self
-                    .proxy
-                    .lock()
-                    .unwrap()
-                    .send_event(EventPayload::all(crate::window::UserEvent::PopoutWindow));
+                let _ = self.proxy.lock().unwrap().send_event(EventPayload::all(
+                    crate::window::UserEvent::PopoutWindow { window: None },
+                ));
             }
             "neovide.exec_detach_handler" => {
                 send_ui(ParallelCommand::Quit, self);

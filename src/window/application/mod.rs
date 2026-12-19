@@ -812,8 +812,13 @@ impl ApplicationHandler<EventPayload> for Application {
                     },
                 }
             }
-            UserEvent::PopoutWindow => {
-                self.window_wrapper.popout_current_window(event_loop, &self.proxy);
+            UserEvent::PopoutWindow { window } => {
+                self.window_wrapper.popout_window(event_loop, &self.proxy, window);
+                self.sync_render_states();
+                self.mark_should_render_all();
+            }
+            UserEvent::CanvasEmptied { canvas } => {
+                self.window_wrapper.close_canvas(canvas);
                 self.sync_render_states();
                 self.mark_should_render_all();
             }

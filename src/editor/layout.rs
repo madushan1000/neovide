@@ -139,6 +139,8 @@ pub struct Gutter {
 pub struct Layout {
     root: Option<Node>,
     chrome: Chrome,
+    /// The window Neovim last put the cursor in on this canvas.
+    current: Option<u64>,
 }
 
 impl Layout {
@@ -266,8 +268,26 @@ impl Layout {
 
     fn has_grid(&self, grid: u64) -> bool { self.window(grid).is_some() }
 
+    /// Records that Neovim put the cursor in `window`, which is where its `CTRL-W` and
+    /// `nvim_set_current_win()` would look first.
+    pub fn mark_current(&mut self, window: u64) { self.current = Some(window); }
+
+    /// The window to make current when this canvas gets the focus.
+    ///
+    /// The one Neovim last had the cursor in, because moving the focus between two OS
+    /// windows should not move it between two windows that share a canvas. A window that
+    /// has left since cannot be focused, so the first one stands in for it.
+    pub fn focus_target(&self) -> Option<u64> {
+        self.current
+            .filter(|window| self.holds(*window))
+            .or_else(|| self.leaves().first().map(|leaf| leaf.window))
+    }
+
     /// Forgets the whole set: the tabpage changed and the windows are not ours to keep.
-    pub fn clear(&mut self) { self.root = None; }
+    pub fn clear(&mut self) {
+        self.root = None;
+        self.current = None;
+    }
 
     pub fn leaves(&self) -> Vec<Leaf> {
         let mut leaves = Vec::new();
@@ -1025,6 +1045,34 @@ mod tests {
         assert!(layout.upsert(1, 2));
 
         assert_eq!((0, 0, 80, 24), rect(&layout, CANVAS, 2));
+    }
+
+    #[test]
+    fn the_focus_target_is_the_window_the_cursor_was_last_in() {
+        let mut layout = Layout::new();
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Right);
+
+        layout.mark_current(2);
+
+        assert_eq!(layout.focus_target(), Some(2));
+    }
+
+    #[test]
+    fn the_focus_target_falls_back_when_the_current_window_left() {
+        let mut layout = Layout::new();
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Right);
+        layout.mark_current(2);
+
+        layout.remove(4);
+
+        assert_eq!(layout.focus_target(), Some(1));
+    }
+
+    #[test]
+    fn an_empty_layout_has_no_focus_target() {
+        assert_eq!(Layout::new().focus_target(), None);
     }
 
     #[test]
