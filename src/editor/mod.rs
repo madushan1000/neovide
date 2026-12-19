@@ -24,6 +24,7 @@ pub use cursor::CursorShape;
 pub use draw_command_batcher::DrawCommandBatcher;
 use intro::IntroMessageExtender;
 use intro::IntroProcessing;
+use layout::Axis;
 use layout::Chrome;
 use layout::Edge;
 use layout::Layout;
@@ -53,6 +54,7 @@ use winit::window::Theme;
 use crate::bridge::EditorMode;
 use crate::bridge::GridLineCell;
 use crate::bridge::GuiOption;
+use crate::bridge::GutterDrag;
 use crate::bridge::MessageKind;
 use crate::bridge::NeovimHandler;
 use crate::bridge::ParallelCommand;
@@ -149,6 +151,21 @@ struct MatchParenCandidate {
     is_cursor: bool,
 }
 
+/// What a drag on a separator is moving.
+///
+/// The press decides it: which split the gutter belongs to, and which of its children the
+/// drag grows. The size is the child's extent when the drag started, so the pointer's
+/// travel is measured from there rather than accumulating rounding on every move.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GutterDragState {
+    path: Vec<usize>,
+    index: usize,
+    /// The axis the boundary is crossed along: a column gutter moves sideways, the
+    /// statusline row of a stacked window moves up and down.
+    axis: Axis,
+    start_size: u64,
+}
+
 #[cfg(target_os = "macos")]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum MatchParenKind {
@@ -186,7 +203,7 @@ const CMDLINE_ROWS: u64 = 1;
 ///
 /// Neovim hands out grid handles from 1 upwards, so keeping chrome well above that range
 /// keeps the two namespaces apart without having to track allocations.
-const CHROME_GRID_BASE: u64 = 1_000_000;
+pub(crate) const CHROME_GRID_BASE: u64 = 1_000_000;
 
 /// Style ids for the colours this client resolves itself.
 ///
@@ -195,15 +212,33 @@ const CHROME_GRID_BASE: u64 = 1_000_000;
 const CHROME_STYLE_BASE: u64 = 1_000_000_000;
 
 /// Grid ids for separator strips: they belong to no window, so they get their own range.
-const SEPARATOR_GRID_BASE: u64 = 2_000_000;
+pub(crate) const SEPARATOR_GRID_BASE: u64 = 2_000_000;
 
 /// The grid the command line is drawn in. There is only ever one, in the row the tree
 /// keeps at the bottom of the canvas.
-const CMDLINE_GRID_ID: u64 = 3_000_000;
+pub(crate) const CMDLINE_GRID_ID: u64 = 3_000_000;
 
 /// The grid messages are drawn in: a band over the bottom of the canvas, above the
 /// command line. Only one is needed; messages stack within it.
 const MESSAGE_GRID_ID: u64 = 4_000_000;
+
+/// Whether `grid` is a strip this client draws itself: a statusline, a separator, the
+/// command line or the message band.
+///
+/// None of them belongs to a Neovim window, so mouse events over one are the client's to
+/// handle: they may not be forwarded, because Neovim has no grid by that name. Every
+/// client-owned grid id is above every handle Neovim hands out, which start at 1.
+pub fn is_chrome_grid(grid: u64) -> bool { grid >= CHROME_GRID_BASE }
+
+/// Whether `grid` is one of the separator columns this client draws.
+pub fn is_separator_grid(grid: u64) -> bool {
+    (SEPARATOR_GRID_BASE..CMDLINE_GRID_ID).contains(&grid)
+}
+
+/// Whether `grid` is one of the statusline strips this client draws.
+pub fn is_statusline_grid(grid: u64) -> bool {
+    (CHROME_GRID_BASE..SEPARATOR_GRID_BASE).contains(&grid)
+}
 
 /// How many rows messages may take over the layout.
 ///
@@ -253,6 +288,8 @@ pub struct Editor {
     separator_fill: String,
     /// How many separator strips are currently drawn.
     separator_strips: usize,
+    /// A drag in progress on a separator, and the size it started from.
+    gutter_drag: Option<GutterDragState>,
     /// Style ids this client handed out, so the same colours reuse one id.
     chrome_styles: HashMap<StatuslineStyle, u64>,
     next_chrome_style: u64,
@@ -341,6 +378,7 @@ impl Editor {
             separator_style: StatuslineStyle::default(),
             separator_fill: "│".to_string(),
             separator_strips: 0,
+            gutter_drag: None,
             chrome_styles: HashMap::new(),
             next_chrome_style: 0,
             statuslines: HashMap::new(),
@@ -862,6 +900,9 @@ impl Editor {
             RedrawEvent::WindowLayout(request) => {
                 trace!("layout request: {request:?}");
                 self.handle_layout_request(request);
+            }
+            RedrawEvent::GutterDrag(drag) => {
+                self.handle_gutter_drag(drag);
             }
             RedrawEvent::NeovideIntroBannerAllowed(allowed) => {
                 self.intro_message_extender.set_sponsor_allowed(
@@ -1423,6 +1464,54 @@ impl Editor {
         self.defined_styles.insert(id, Arc::new(style));
         self.caret_styles.insert(attribute, id);
         id
+    }
+
+    /// Moves the boundary a separator draws, as a mouse drag on it asks.
+    ///
+    /// The separator belongs to no Neovim window: what a drag changes is the client's own
+    /// proportions, which are then handed to Neovim as window sizes. Without that, Neovim
+    /// would keep the widths its frame tree had and the next redraw would put the boundary
+    /// back where it was.
+    fn handle_gutter_drag(&mut self, drag: GutterDrag) {
+        match drag {
+            GutterDrag::Press { cell } => {
+                let cell = (cell.x, cell.y);
+                self.gutter_drag = self
+                    .layout
+                    .gutters(self.layout_canvas())
+                    .into_iter()
+                    .find(|gutter| {
+                        gutter.rect.min.x <= cell.0
+                            && cell.0 < gutter.rect.max.x
+                            && gutter.rect.min.y <= cell.1
+                            && cell.1 < gutter.rect.max.y
+                    })
+                    .map(|gutter| GutterDragState {
+                        path: gutter.path,
+                        index: gutter.index,
+                        axis: gutter.axis,
+                        start_size: gutter.size,
+                    });
+                trace!("gutter press at {cell:?}: {:?}", self.gutter_drag);
+            }
+            GutterDrag::Move { columns, rows } => {
+                let Some(drag) = self.gutter_drag.clone() else {
+                    return;
+                };
+                let travel = match drag.axis {
+                    Axis::Columns => columns,
+                    Axis::Rows => rows,
+                };
+                let start = i64::try_from(drag.start_size).unwrap_or(i64::MAX);
+                let requested = (start + travel).max(1) as u64;
+                if self.layout.resize_child(&drag.path, drag.index, requested) {
+                    self.apply_layout();
+                }
+            }
+            GutterDrag::Release => {
+                self.gutter_drag = None;
+            }
+        }
     }
 
     /// Fills the cells kept between side-by-side panes with the vertical separator.

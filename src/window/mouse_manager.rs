@@ -13,12 +13,20 @@ use winit::event::MouseScrollDelta;
 use winit::event::Touch;
 use winit::event::TouchPhase;
 use winit::event::WindowEvent;
+use winit::window::Cursor;
+use winit::window::CursorIcon;
 use winit::window::Window;
 
+use crate::bridge::GutterDrag;
 use crate::bridge::NeovimHandler;
+use crate::bridge::RedrawEvent;
 use crate::bridge::SerialCommand;
 use crate::bridge::send_ui;
+use crate::cmd_line::CmdLineSettings;
 use crate::editor::WindowType;
+use crate::editor::is_chrome_grid;
+use crate::editor::is_separator_grid;
+use crate::editor::is_statusline_grid;
 use crate::renderer::MessageSelection;
 use crate::renderer::Renderer;
 use crate::renderer::WindowDrawDetails;
@@ -61,6 +69,53 @@ fn scroll_direction_and_count(
 struct DragDetails {
     draw_details: WindowDrawDetails,
     button: MouseButton,
+}
+
+/// What the pointer is over, as far as the shape of the cursor goes.
+///
+/// A splitter is the client's, so it is also the client's job to say that it can be
+/// dragged: the text cursor over a statusline row says the opposite.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PointerShape {
+    /// Anything else: whatever the user configured.
+    #[default]
+    Configured,
+    /// A separator column, which moves sideways.
+    ColumnBoundary,
+    /// The statusline row of a stacked window, which moves up and down.
+    RowBoundary,
+}
+
+/// What the pointer is over, from the regions last drawn.
+///
+/// A separator column says so itself. A statusline is a boundary only when another window
+/// begins on the row below it: the last window of a column has a statusline too, and
+/// dragging that one would move nothing.
+fn boundary_under(
+    position: PixelPos<f32>,
+    regions: &[WindowDrawDetails],
+    row_height: f32,
+) -> PointerShape {
+    let Some(details) = regions.iter().rfind(|details| details.region.contains(&position)) else {
+        return PointerShape::Configured;
+    };
+
+    if is_separator_grid(details.id) {
+        return PointerShape::ColumnBoundary;
+    }
+    if !is_statusline_grid(details.id) {
+        return PointerShape::Configured;
+    }
+
+    // Half a row of slack: both edges come from the same grid scale, but round differently.
+    let below = details.region.max.y;
+    let stacked = regions.iter().any(|other| {
+        other.window_type == WindowType::Editor
+            && (other.region.min.y - below).abs() < row_height / 2.0
+            && other.region.min.x < details.region.max.x
+            && details.region.min.x < other.region.max.x
+    });
+    if stacked { PointerShape::RowBoundary } else { PointerShape::Configured }
 }
 
 #[derive(Clone, Debug)]
@@ -131,6 +186,10 @@ pub struct MouseManager {
 
     settings: Arc<Settings>,
     message_selection: Option<MessageSelectionState>,
+    /// Where the pointer went down on a separator, while that drag is in progress.
+    separator_drag: Option<PixelPos<f32>>,
+    /// The shape last asked for, so a move over the same boundary changes nothing.
+    pointer_shape: PointerShape,
 }
 
 impl MouseManager {
@@ -147,6 +206,8 @@ impl MouseManager {
             enabled: true,
             settings,
             message_selection: None,
+            separator_drag: None,
+            pointer_shape: PointerShape::Configured,
         }
     }
 
@@ -259,6 +320,32 @@ impl MouseManager {
         self.settings.get::<WindowSettings>().message_area_drag_selection
     }
 
+    fn pointer_shape_under(&self, editor_state: &EditorState) -> PointerShape {
+        boundary_under(
+            self.window_position,
+            editor_state.window_regions,
+            editor_state.grid_scale.height(),
+        )
+    }
+
+    /// Asks the window for the cursor the pointer earns, when it changes.
+    fn update_pointer_shape(&mut self, editor_state: &EditorState) {
+        let shape = self.pointer_shape_under(editor_state);
+        if shape == self.pointer_shape {
+            return;
+        }
+        self.pointer_shape = shape;
+
+        let icon = match shape {
+            PointerShape::ColumnBoundary => CursorIcon::EwResize,
+            PointerShape::RowBoundary => CursorIcon::NsResize,
+            PointerShape::Configured => {
+                self.settings.get::<CmdLineSettings>().mouse_cursor_icon.parse()
+            }
+        };
+        editor_state.window.set_cursor(Cursor::Icon(icon));
+    }
+
     fn handle_pointer_motion(
         &mut self,
         position: PixelPos<f32>,
@@ -270,6 +357,19 @@ impl MouseManager {
         let relative_window_rect = PixelRect::from_size(window_size);
 
         self.window_position = position;
+
+        // A drag on a separator is the client's: it moves the boundary the separator draws,
+        // so it neither reaches Neovim nor takes part in window resolution.
+        if let Some(press) = self.separator_drag {
+            let scale = *editor_state.grid_scale;
+            let here: GridPos<f32> = position / scale;
+            let there: GridPos<f32> = press / scale;
+            let columns = here.x.floor() as i64 - there.x.floor() as i64;
+            let rows = here.y.floor() as i64 - there.y.floor() as i64;
+            neovim_handler
+                .send_redraw_event(RedrawEvent::GutterDrag(GutterDrag::Move { columns, rows }));
+            return MessageSelectionEvent::Outside;
+        }
 
         let message_selection_enabled = self.message_area_drag_selection_enabled();
         if !message_selection_enabled && self.clear_message_selection() {
@@ -351,6 +451,7 @@ impl MouseManager {
             self.has_moved = self.drag_details.is_some() && (self.has_moved || has_moved);
         }
 
+        self.update_pointer_shape(editor_state);
         MessageSelectionEvent::Outside
     }
 
@@ -414,6 +515,39 @@ impl MouseManager {
         None
     }
 
+    /// Starts and ends a drag on a strip the client draws.
+    ///
+    /// A separator column and the statusline row of a stacked window are both boundaries,
+    /// so a left press on either begins a drag and the editor decides which boundary, if
+    /// any, the press landed on. Buttons other than the left one do nothing there, and
+    /// still go no further.
+    fn handle_chrome_button(
+        &mut self,
+        mouse_button: MouseButton,
+        down: bool,
+        editor_state: &EditorState,
+        neovim_handler: &NeovimHandler,
+    ) {
+        if mouse_button != MouseButton::Left {
+            return;
+        }
+
+        if down {
+            let cells: GridPos<f32> = self.window_position / *editor_state.grid_scale;
+            let cell =
+                GridPos::new(cells.x.floor().max(0.0) as u64, cells.y.floor().max(0.0) as u64);
+            self.separator_drag = Some(self.window_position);
+            // The strip under the press decides what moves, so the drag cannot jump to
+            // another boundary halfway through.
+            neovim_handler.send_redraw_event(RedrawEvent::GutterDrag(GutterDrag::Press { cell }));
+        } else if self.separator_drag.take().is_some() {
+            neovim_handler.send_redraw_event(RedrawEvent::GutterDrag(GutterDrag::Release));
+        }
+
+        self.drag_details = None;
+        self.has_moved = false;
+    }
+
     fn send_nvim_mouse_button(
         &mut self,
         mouse_button: MouseButton,
@@ -430,6 +564,13 @@ impl MouseManager {
 
         if let Some(button_text) = mouse_button_to_button_text(mouse_button) {
             if let &Some(details) = &self.get_window_details_under_mouse(editor_state) {
+                // A strip the client draws is not a Neovim grid: the press may start a
+                // boundary drag, and either way it stops here.
+                if is_chrome_grid(details.id) {
+                    self.handle_chrome_button(mouse_button, down, editor_state, neovim_handler);
+                    return;
+                }
+
                 let action = if down { "press".to_owned() } else { "release".to_owned() };
 
                 let position = if !down && self.has_moved {
@@ -523,6 +664,12 @@ impl MouseManager {
         }
 
         let draw_details = self.get_window_details_under_mouse(editor_state);
+
+        // A strip the client draws has no Neovim grid, so there is nothing to scroll there.
+        if draw_details.is_some_and(|details| is_chrome_grid(details.id)) {
+            return;
+        }
+
         let grid_id =
             draw_details.map(|details| details.event_grid_id(&self.settings)).unwrap_or(0);
 
@@ -756,6 +903,93 @@ impl MouseManager {
             _ => {}
         }
 
+        // A release outside the window never arrives, and leaving the window or losing focus
+        // mid-drag takes the pointer away from the separator: either way the drag ends here,
+        // so it cannot carry on with no button held.
+        if matches!(event, WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false))
+            && self.separator_drag.take().is_some()
+        {
+            neovim_handler.send_redraw_event(RedrawEvent::GutterDrag(GutterDrag::Release));
+        }
+        if matches!(event, WindowEvent::CursorLeft { .. })
+            && self.pointer_shape != PointerShape::Configured
+        {
+            self.pointer_shape = PointerShape::Configured;
+            let icon = self.settings.get::<CmdLineSettings>().mouse_cursor_icon.parse();
+            window.set_cursor(Cursor::Icon(icon));
+        }
+
         MouseEventResult { overlay_event }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::CHROME_GRID_BASE;
+    use crate::editor::CMDLINE_GRID_ID;
+    use crate::editor::SEPARATOR_GRID_BASE;
+
+    const ROW: f32 = 16.0;
+    const COLUMN: f32 = 8.0;
+
+    fn region(
+        id: u64,
+        window_type: WindowType,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    ) -> WindowDrawDetails {
+        WindowDrawDetails {
+            id,
+            region: PixelRect::from_origin_and_size((x, y).into(), (width, height).into()),
+            grid_size: GridSize::new(width as u32, height as u32),
+            window_type,
+        }
+    }
+
+    fn at(x: f32, y: f32) -> PixelPos<f32> { (x, y).into() }
+
+    #[test]
+    fn a_separator_column_asks_for_a_sideways_resize() {
+        let regions = vec![
+            region(2, WindowType::Editor, 0.0, 0.0, 80.0, 160.0),
+            region(SEPARATOR_GRID_BASE, WindowType::Chrome, 80.0, 0.0, COLUMN, 160.0),
+            region(4, WindowType::Editor, 88.0, 0.0, 80.0, 160.0),
+        ];
+
+        assert_eq!(PointerShape::ColumnBoundary, boundary_under(at(84.0, 40.0), &regions, ROW));
+    }
+
+    #[test]
+    fn a_statusline_with_a_window_below_asks_for_an_upright_resize() {
+        let regions = vec![
+            region(2, WindowType::Editor, 0.0, 0.0, 160.0, 152.0),
+            region(CHROME_GRID_BASE + 1000, WindowType::Chrome, 0.0, 152.0, 160.0, ROW),
+            region(4, WindowType::Editor, 0.0, 168.0, 160.0, 152.0),
+        ];
+
+        assert_eq!(PointerShape::RowBoundary, boundary_under(at(40.0, 155.0), &regions, ROW));
+    }
+
+    #[test]
+    fn the_statusline_of_the_last_window_is_no_boundary() {
+        let regions = vec![
+            region(2, WindowType::Editor, 0.0, 0.0, 160.0, 152.0),
+            region(CHROME_GRID_BASE + 1000, WindowType::Chrome, 0.0, 152.0, 160.0, ROW),
+            // The footer, which is below the statusline but belongs to no window.
+            region(CMDLINE_GRID_ID, WindowType::Chrome, 0.0, 168.0, 160.0, ROW),
+        ];
+
+        assert_eq!(PointerShape::Configured, boundary_under(at(40.0, 155.0), &regions, ROW));
+    }
+
+    #[test]
+    fn text_and_empty_space_keep_the_configured_cursor() {
+        let regions = vec![region(2, WindowType::Editor, 0.0, 0.0, 160.0, 160.0)];
+
+        assert_eq!(PointerShape::Configured, boundary_under(at(40.0, 40.0), &regions, ROW));
+        assert_eq!(PointerShape::Configured, boundary_under(at(400.0, 400.0), &regions, ROW));
     }
 }

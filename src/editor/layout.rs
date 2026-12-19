@@ -119,6 +119,21 @@ pub struct Split {
     pub children: Vec<Node>,
 }
 
+/// A separator between two children of one split, and the boundary it draws.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gutter {
+    /// The cells the separator occupies.
+    pub rect: GridRect<u64>,
+    /// Path to the split whose children this gutter sits between.
+    pub path: Vec<usize>,
+    /// Index of the child *before* the gutter: the one a drag grows.
+    pub index: usize,
+    /// The axis the children are divided along.
+    pub axis: Axis,
+    /// Cells that child has along `axis` right now, which a drag moves from.
+    pub size: u64,
+}
+
 /// The visible window set of the current tabpage.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Layout {
@@ -269,16 +284,30 @@ impl Layout {
 
     /// The cells kept between side-by-side children, in tree order.
     ///
-    /// These are the columns a client draws its vertical separator in. Stacked children
-    /// contribute none: the statusline of the window above divides them.
+    /// These are the columns a client draws its vertical separator in. A stacked pair is
+    /// divided by the statusline row of the window above, which the strip drawing already
+    /// owns, so only the column gutters are drawn here.
     pub fn separator_rects(&self, canvas: Size) -> Vec<GridRect<u64>> {
-        let mut separators = Vec::new();
-        if let Some(root) = self.root.as_ref() {
-            separators_in(root, (0, 0), canvas, self.chrome.separator, &mut separators);
-        }
-        separators
+        self.gutters(canvas)
+            .into_iter()
+            .filter(|gutter| gutter.axis == Axis::Columns)
+            .map(|gutter| gutter.rect)
+            .collect()
     }
 
+    /// The cells a client draws its separators in, with what each one separates.
+    ///
+    /// A gutter sits between two children of one split, so it is the boundary between
+    /// them: dragging it grows the child before it and shrinks the rest. Side-by-side
+    /// siblings are divided by a separator column, stacked ones by the statusline row of
+    /// the window above, so both are gutters and either can be dragged.
+    pub fn gutters(&self, canvas: Size) -> Vec<Gutter> {
+        let mut gutters = Vec::new();
+        if let Some(root) = self.root.as_ref() {
+            gutters_in(root, &mut Vec::new(), (0, 0), canvas, self.chrome, &mut gutters);
+        }
+        gutters
+    }
     /// Gives every window the same share of its parent, like `:wincmd =`.
     ///
     /// Neovim asks for this from `'equalalways'` and `:wincmd =`. Equal weights at every
@@ -316,16 +345,44 @@ impl Layout {
         resized
     }
 
+    /// Gives the child at `index` of the split at `path` the cells it should have, handing
+    /// the difference to its siblings in the proportions they already had.
+    ///
+    /// This is the operation behind both a resize request and a dragged separator: one
+    /// names a window, the other names the child a gutter sits after.
+    /// @return whether the split was found
+    pub fn resize_child(&mut self, path: &[usize], index: usize, requested: u64) -> bool {
+        let Some(axis) =
+            self.root.as_ref().and_then(|root| split_at_ref(root, path)).map(|s| s.axis)
+        else {
+            return false;
+        };
+        self.resize_child_along(path, index, axis, requested)
+    }
+
     fn resize_axis(&mut self, grid: u64, axis: Axis, requested: u64) -> bool {
         let Some((path, index)) = self.axis_split_for(grid, axis) else {
             return false;
         };
+        self.resize_child_along(&path, index, axis, requested)
+    }
+
+    fn resize_child_along(
+        &mut self,
+        path: &[usize],
+        index: usize,
+        axis: Axis,
+        requested: u64,
+    ) -> bool {
         let Some(root) = self.root.as_mut() else {
             return false;
         };
-        let Some(split) = split_at(root, &path) else {
+        let Some(split) = split_at(root, path) else {
             return false;
         };
+        if index >= split.children.len() {
+            return false;
+        }
 
         let gaps = split.children.len().saturating_sub(1) as u64;
         let weights: Vec<u64> = split.children.iter().map(|child| weight_of(child, axis)).collect();
@@ -756,12 +813,13 @@ fn collect_leaves(node: &Node, leaves: &mut Vec<Leaf>) {
 }
 
 /// Collects the gutter cells of every column split, mirroring [`assign_rects`].
-fn separators_in(
+fn gutters_in(
     node: &Node,
+    path: &mut Vec<usize>,
     origin: (u64, u64),
     area: Size,
-    separator: u64,
-    separators: &mut Vec<GridRect<u64>>,
+    chrome: Chrome,
+    gutters: &mut Vec<Gutter>,
 ) {
     let Node::Split(split) = node else {
         return;
@@ -769,7 +827,7 @@ fn separators_in(
 
     let axis = split.axis;
     let gap = match axis {
-        Axis::Columns => separator,
+        Axis::Columns => chrome.separator,
         Axis::Rows => 0,
     };
     let gaps = split.children.len().saturating_sub(1) as u64;
@@ -794,25 +852,46 @@ fn separators_in(
             Axis::Rows => (origin.0, origin.1 + offset),
             Axis::Columns => (origin.0 + offset, origin.1),
         };
-        separators_in(child, child_origin, child_area, separator, separators);
+        path.push(index);
+        gutters_in(child, path, child_origin, child_area, chrome, gutters);
+        path.pop();
 
         given += share;
         offset += share;
-        if index + 1 != split.children.len() && gap > 0 {
-            // The cells between this child and the next are the separator's.
-            let gutter = match axis {
-                Axis::Columns => GridRect::from_origin_and_size(
+        if index + 1 != split.children.len() {
+            // The boundary between two children is the child's own last cells: a column
+            // between side-by-side siblings, the statusline row of a stacked one.
+            let rect = match axis {
+                Axis::Columns if gap > 0 => Some(GridRect::from_origin_and_size(
                     (origin.0 + offset, origin.1).into(),
                     (gap, area.height).into(),
-                ),
-                Axis::Rows => GridRect::from_origin_and_size(
-                    (origin.0, origin.1 + offset).into(),
-                    (area.width, gap).into(),
-                ),
+                )),
+                Axis::Rows if chrome.statusline > 0 => Some(GridRect::from_origin_and_size(
+                    (origin.0, origin.1 + offset.saturating_sub(chrome.statusline)).into(),
+                    (area.width, chrome.statusline.min(share)).into(),
+                )),
+                _ => None,
             };
-            separators.push(gutter);
+            if let Some(rect) = rect {
+                gutters.push(Gutter { rect, path: path.clone(), index, axis, size: share });
+            }
             offset += gap;
         }
+    }
+}
+
+/// The split at `path`, if there is one.
+fn split_at_ref<'a>(node: &'a Node, path: &[usize]) -> Option<&'a Split> {
+    let mut node = node;
+    for index in path {
+        let Node::Split(split) = node else {
+            return None;
+        };
+        node = split.children.get(*index)?;
+    }
+    match node {
+        Node::Split(split) => Some(split),
+        Node::Leaf(_) => None,
     }
 }
 
@@ -917,6 +996,149 @@ mod tests {
         // The new window asked to go left, so it is the first column.
         assert_eq!((0, 0, 40, 24), rect(&layout, CANVAS, 4));
         assert_eq!((40, 0, 40, 24), rect(&layout, CANVAS, 2));
+    }
+
+    fn with_separators() -> Layout {
+        let mut layout = Layout::new();
+        layout.set_chrome(Chrome { statusline: 1, separator: 1 });
+        layout
+    }
+
+    #[test]
+    fn a_side_by_side_pair_has_one_gutter_between_it() {
+        let mut layout = with_separators();
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Right);
+
+        let gutters = layout.gutters(CANVAS);
+        assert_eq!(1, gutters.len());
+        let gutter = &gutters[0];
+        // The separators are one cell each, so the panes are 39 and 40 wide and the cell
+        // between them is the gutter.
+        assert_eq!(
+            (39, 0, 1, 24),
+            (
+                gutter.rect.min.x,
+                gutter.rect.min.y,
+                gutter.rect.max.x - gutter.rect.min.x,
+                gutter.rect.max.y - gutter.rect.min.y
+            )
+        );
+        assert!(gutter.path.is_empty());
+        assert_eq!(0, gutter.index);
+        assert_eq!(Axis::Columns, gutter.axis);
+        assert_eq!(39, gutter.size);
+    }
+
+    #[test]
+    fn a_stacked_pair_has_a_gutter_on_the_statusline_row() {
+        let mut layout = with_separators();
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Below);
+
+        // The boundary is the statusline row of the window above, which is the last row of
+        // its rectangle, so it reaches from 11 to 12.
+        let gutters = layout.gutters(CANVAS);
+        assert_eq!(1, gutters.len());
+        assert_eq!(
+            (0, 11, 80, 1),
+            (
+                gutters[0].rect.min.x,
+                gutters[0].rect.min.y,
+                gutters[0].rect.max.x,
+                gutters[0].rect.max.y - gutters[0].rect.min.y
+            )
+        );
+        assert_eq!(Axis::Rows, gutters[0].axis);
+        assert_eq!(12, gutters[0].size);
+        // It is not drawn as a separator: the statusline strip already covers it.
+        assert!(layout.separator_rects(CANVAS).is_empty());
+    }
+
+    #[test]
+    fn a_statusline_drag_resizes_the_window_above() {
+        let mut layout = with_separators();
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Below);
+        layout.settle(CANVAS);
+
+        // Three rows taller for the upper window, taken from the one below.
+        assert!(layout.resize_child(&[], 0, 15));
+        assert_eq!((0, 0, 80, 15), rect(&layout, CANVAS, 2));
+        assert_eq!((0, 15, 80, 9), rect(&layout, CANVAS, 4));
+        // The gutter followed the boundary down.
+        assert_eq!(14, layout.gutters(CANVAS)[0].rect.min.y);
+    }
+
+    #[test]
+    fn a_stacked_gutter_keeps_a_row_for_the_window_below() {
+        let mut layout = with_separators();
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Below);
+        layout.settle(CANVAS);
+
+        assert!(layout.resize_child(&[], 0, 400));
+        assert_eq!(23, rect(&layout, CANVAS, 2).3);
+        assert_eq!(1, rect(&layout, CANVAS, 4).3);
+    }
+
+    #[test]
+    fn a_gutter_knows_the_split_it_belongs_to() {
+        let mut layout = with_separators();
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Right);
+        layout.split(4, 5, 6, Edge::Below);
+
+        let gutters = layout.gutters(CANVAS);
+        assert_eq!(1, gutters.len());
+        // The new split nests inside the second column, so the outer gutter points at the
+        // outer split and the child before it.
+        assert!(gutters[0].path.is_empty());
+        assert_eq!(0, gutters[0].index);
+    }
+
+    #[test]
+    fn a_gutter_drag_grows_the_child_before_it() {
+        let mut layout = with_separators();
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Right);
+        layout.settle(CANVAS);
+
+        // Three cells wider, and the sibling gives them up.
+        assert!(layout.resize_child(&[], 0, 42));
+        let first = rect(&layout, CANVAS, 2);
+        let second = rect(&layout, CANVAS, 4);
+        assert_eq!(42, first.2);
+        assert_eq!(37, second.2);
+        // The gutter moved with the boundary rather than staying put.
+        assert_eq!(42, layout.gutters(CANVAS)[0].rect.min.x);
+    }
+
+    #[test]
+    fn a_gutter_drag_keeps_a_cell_for_every_other_child() {
+        let mut layout = with_separators();
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Right);
+        layout.split(2, 3, 6, Edge::Right);
+        layout.settle(CANVAS);
+
+        // Well past the right edge: the other two keep a cell each rather than vanishing.
+        assert!(layout.resize_child(&[], 0, 500));
+        let widths: Vec<u64> =
+            [2, 4, 6].iter().map(|grid| rect(&layout, CANVAS, *grid).2).collect();
+        assert_eq!(76, widths[0]);
+        assert!(widths[1] >= 1 && widths[2] >= 1);
+    }
+
+    #[test]
+    fn a_gutter_drag_needs_a_split_that_exists() {
+        let mut layout = with_separators();
+        layout.upsert(1, 2);
+        layout.settle(CANVAS);
+
+        assert!(!layout.resize_child(&[], 0, 10));
+        // A window is not a split: there is nothing there to divide.
+        assert!(!layout.resize_child(&[0], 0, 10));
     }
 
     #[test]

@@ -18,6 +18,7 @@ use crate::editor::CursorMode;
 use crate::editor::CursorShape;
 use crate::editor::Style;
 use crate::editor::UnderlineStyle;
+use crate::units::GridPos;
 use crate::window::ProgressBarUpdate;
 use crate::window::UserEvent;
 
@@ -568,6 +569,21 @@ pub enum RedrawEvent {
         metadata: Option<ScrollbarWindowMetadata>,
     },
     NeovideIntroBannerAllowed(bool),
+    /// A drag on one of the client's own separator strips. Not a server event: separators
+    /// belong to the client, so they are what moves the boundary they draw.
+    GutterDrag(GutterDrag),
+}
+
+/// One step of a drag on a separator strip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GutterDrag {
+    /// The pointer went down on the separator covering `cell`, in canvas cells.
+    Press { cell: GridPos<u64> },
+    /// The pointer is `columns`/`rows` cells from where it went down. Which of the two
+    /// counts is the boundary's own axis, decided when the press found it.
+    Move { columns: i64, rows: i64 },
+    /// The pointer came up, or the drag was lost.
+    Release,
 }
 
 /// Buffer identity and scrollbar eligibility reported for a Neovim window.
