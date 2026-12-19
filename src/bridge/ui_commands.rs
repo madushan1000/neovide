@@ -607,6 +607,14 @@ pub enum ParallelCommand {
     Statuslines {
         windows: Vec<u64>,
     },
+    /// Reports a click on a statusline strip this client drew: the `%@` item covering
+    /// `column` in that window's 'statusline' runs, as it would if Neovim drew the strip.
+    StatuslineClick {
+        window: u64,
+        column: u64,
+        button: String,
+        modifier: String,
+    },
     FileDrop {
         path: String,
         tabs: Option<bool>,
@@ -853,6 +861,14 @@ impl ParallelCommand {
                         }
                     })
             }
+            ParallelCommand::StatuslineClick { window, column, button, modifier } => nvim
+                .call(
+                    "nvim_ui_win_statusline_click",
+                    call_args![window as i64, column as i64, button, modifier],
+                )
+                .await
+                .context("StatuslineClick failed")
+                .map(|_value| ()),
             ParallelCommand::FocusLost => {
                 nvim.ui_set_focus(false).await.context("FocusLost failed")
             }

@@ -91,6 +91,7 @@ tracy-client-sys = { version = "0.28.0", default-features = false, features = [
   "fibers",
   "manual-lifetime",
 ], optional = true }
+unicode-width = "0.2.0"
 winit = { version = "=0.30.13", features = ["serde"] }
 
 [dev-dependencies]

@@ -19,10 +19,12 @@ use winit::window::Window;
 
 use crate::bridge::GutterDrag;
 use crate::bridge::NeovimHandler;
+use crate::bridge::ParallelCommand;
 use crate::bridge::RedrawEvent;
 use crate::bridge::SerialCommand;
 use crate::bridge::send_ui;
 use crate::cmd_line::CmdLineSettings;
+use crate::editor::CHROME_GRID_BASE;
 use crate::editor::WindowType;
 use crate::editor::is_chrome_grid;
 use crate::editor::is_separator_grid;
@@ -118,6 +120,34 @@ fn boundary_under(
     if stacked { PointerShape::RowBoundary } else { PointerShape::Configured }
 }
 
+/// A press on one of the strips the client draws itself.
+///
+/// A strip is a boundary (a separator column, or the statusline row of a stacked window)
+/// or chrome that belongs to nothing (the footer). Dragging a boundary moves it; a press
+/// that ends without moving is a click, which a statusline reports to Neovim.
+#[derive(Clone, Copy, Debug)]
+struct ChromePress {
+    position: PixelPos<f32>,
+    grid: u64,
+    /// The strip's top-left corner, so a click column is measured inside it.
+    origin: PixelPos<f32>,
+}
+
+/// Whether a press and its release are one click, rather than a drag.
+///
+/// A cell of slack: a pointer that never moves can still report a fraction of a cell, from
+/// subpixel scaling or acceleration, and a click that moved nothing should stay a click.
+fn press_is_click(start: PixelPos<f32>, end: PixelPos<f32>, scale: GridScale) -> bool {
+    let moved: GridVec<f32> = (end - start) / scale;
+    moved.x.abs() < 1.0 && moved.y.abs() < 1.0
+}
+
+/// The cell of a strip a position falls in, counted from the strip's top-left corner.
+fn strip_cell(position: PixelPos<f32>, origin: PixelPos<f32>, scale: GridScale) -> u64 {
+    let inside: GridVec<f32> = (position - origin) / scale;
+    inside.x.floor().max(0.0) as u64
+}
+
 #[derive(Clone, Debug)]
 struct MessageSelectionState {
     draw_details: WindowDrawDetails,
@@ -186,8 +216,9 @@ pub struct MouseManager {
 
     settings: Arc<Settings>,
     message_selection: Option<MessageSelectionState>,
-    /// Where the pointer went down on a separator, while that drag is in progress.
-    separator_drag: Option<PixelPos<f32>>,
+    /// Where the pointer went down on a strip the client draws, and which strip it was,
+    /// while that press is still open.
+    separator_drag: Option<ChromePress>,
     /// The shape last asked for, so a move over the same boundary changes nothing.
     pointer_shape: PointerShape,
 }
@@ -363,7 +394,7 @@ impl MouseManager {
         if let Some(press) = self.separator_drag {
             let scale = *editor_state.grid_scale;
             let here: GridPos<f32> = position / scale;
-            let there: GridPos<f32> = press / scale;
+            let there: GridPos<f32> = press.position / scale;
             let columns = here.x.floor() as i64 - there.x.floor() as i64;
             let rows = here.y.floor() as i64 - there.y.floor() as i64;
             neovim_handler
@@ -525,6 +556,7 @@ impl MouseManager {
         &mut self,
         mouse_button: MouseButton,
         down: bool,
+        details: &WindowDrawDetails,
         editor_state: &EditorState,
         neovim_handler: &NeovimHandler,
     ) {
@@ -532,16 +564,38 @@ impl MouseManager {
             return;
         }
 
+        let scale = *editor_state.grid_scale;
         if down {
-            let cells: GridPos<f32> = self.window_position / *editor_state.grid_scale;
+            let cells: GridPos<f32> = self.window_position / scale;
             let cell =
                 GridPos::new(cells.x.floor().max(0.0) as u64, cells.y.floor().max(0.0) as u64);
-            self.separator_drag = Some(self.window_position);
+            self.separator_drag = Some(ChromePress {
+                position: self.window_position,
+                grid: details.id,
+                origin: details.region.min,
+            });
             // The strip under the press decides what moves, so the drag cannot jump to
             // another boundary halfway through.
             neovim_handler.send_redraw_event(RedrawEvent::GutterDrag(GutterDrag::Press { cell }));
-        } else if self.separator_drag.take().is_some() {
+        } else if let Some(press) = self.separator_drag.take() {
             neovim_handler.send_redraw_event(RedrawEvent::GutterDrag(GutterDrag::Release));
+
+            // A press that ends where it started is a click, not a drag. Only a statusline
+            // has anything to report: `%@` items in 'statusline' run from it.
+            if press_is_click(press.position, self.window_position, scale)
+                && is_statusline_grid(press.grid)
+                && let Some(window) = press.grid.checked_sub(CHROME_GRID_BASE)
+            {
+                send_ui(
+                    ParallelCommand::StatuslineClick {
+                        window,
+                        column: strip_cell(press.position, press.origin, scale),
+                        button: "left".to_string(),
+                        modifier: editor_state.keyboard_manager.format_modifier_string("", true),
+                    },
+                    neovim_handler,
+                );
+            }
         }
 
         self.drag_details = None;
@@ -562,15 +616,18 @@ impl MouseManager {
             return;
         }
 
+        // A strip the client draws is checked first, and against the real regions: a
+        // separator or a statusline has no Neovim grid behind it, so it can never be
+        // addressed through the single grid mouse-grid detection sends everything to.
+        if let Some(details) = self.get_window_details_under_mouse_raw(editor_state)
+            && is_chrome_grid(details.id)
+        {
+            self.handle_chrome_button(mouse_button, down, details, editor_state, neovim_handler);
+            return;
+        }
+
         if let Some(button_text) = mouse_button_to_button_text(mouse_button) {
             if let &Some(details) = &self.get_window_details_under_mouse(editor_state) {
-                // A strip the client draws is not a Neovim grid: the press may start a
-                // boundary drag, and either way it stops here.
-                if is_chrome_grid(details.id) {
-                    self.handle_chrome_button(mouse_button, down, editor_state, neovim_handler);
-                    return;
-                }
-
                 let action = if down { "press".to_owned() } else { "release".to_owned() };
 
                 let position = if !down && self.has_moved {
@@ -663,12 +720,16 @@ impl MouseManager {
             return;
         }
 
-        let draw_details = self.get_window_details_under_mouse(editor_state);
-
         // A strip the client draws has no Neovim grid, so there is nothing to scroll there.
-        if draw_details.is_some_and(|details| is_chrome_grid(details.id)) {
+        // The regions are the real ones, not the canvas the grid-detection setting reports.
+        if self
+            .get_window_details_under_mouse_raw(editor_state)
+            .is_some_and(|details| is_chrome_grid(details.id))
+        {
             return;
         }
+
+        let draw_details = self.get_window_details_under_mouse(editor_state);
 
         let grid_id =
             draw_details.map(|details| details.event_grid_id(&self.settings)).unwrap_or(0);
@@ -983,6 +1044,31 @@ mod tests {
         ];
 
         assert_eq!(PointerShape::Configured, boundary_under(at(40.0, 155.0), &regions, ROW));
+    }
+
+    #[test]
+    fn a_press_that_does_not_move_is_a_click() {
+        let scale = GridScale::new(PixelSize::new(COLUMN, ROW));
+
+        assert!(press_is_click(at(100.0, 100.0), at(100.0, 100.0), scale));
+        // Less than a cell is still a click: subpixel scaling can nudge a still pointer.
+        assert!(press_is_click(at(100.0, 100.0), at(103.0, 108.0), scale));
+        // A cell or more in either direction is a drag.
+        assert!(!press_is_click(at(100.0, 100.0), at(109.0, 100.0), scale));
+        assert!(!press_is_click(at(100.0, 100.0), at(100.0, 117.0), scale));
+    }
+
+    #[test]
+    fn a_click_column_is_counted_inside_the_strip() {
+        let scale = GridScale::new(PixelSize::new(COLUMN, ROW));
+        let origin = at(500.0, 152.0);
+
+        assert_eq!(0, strip_cell(at(500.0, 160.0), origin, scale));
+        assert_eq!(0, strip_cell(at(507.0, 160.0), origin, scale));
+        assert_eq!(1, strip_cell(at(508.0, 160.0), origin, scale));
+        assert_eq!(11, strip_cell(at(588.0, 160.0), origin, scale));
+        // A position left of the strip cannot produce a wrapped column.
+        assert_eq!(0, strip_cell(at(400.0, 160.0), origin, scale));
     }
 
     #[test]

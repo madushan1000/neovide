@@ -47,6 +47,7 @@ pub use style::Colors;
 pub use style::Style;
 pub use style::UnderlineStyle;
 use tokio::sync::mpsc::unbounded_channel;
+use unicode_width::UnicodeWidthChar;
 pub use window::*;
 use winit::event_loop::EventLoopProxy;
 use winit::window::Theme;
@@ -1192,22 +1193,11 @@ impl Editor {
 
             self.set_chrome_position(grid, rect);
             let runs = self.statuslines.get(&leaf.window).cloned().unwrap_or_default();
-            let mut cells = Vec::new();
-            let mut column = 0;
-            for run in &runs {
-                let style = self.style_id(run.style);
-                for character in run.text.chars() {
-                    if column >= width {
-                        break;
-                    }
-                    cells.push(GridLineCell {
-                        text: character.to_string(),
-                        highlight_id: Some(style),
-                        repeat: None,
-                    });
-                    column += 1;
-                }
-            }
+            let mut cells = styled_text_cells(
+                runs.iter().map(|run| (self.style_id(run.style), run.text.as_str())),
+            );
+            cells.truncate(width as usize);
+            let column = cells.len() as u64;
             if column < width {
                 // Paint the rest of the band, so the strip reads as a bar and not as a
                 // few characters floating over the buffer background.
@@ -1391,17 +1381,10 @@ impl Editor {
 
         let band = self.message_style_id(0);
         for (row, line) in lines.iter().enumerate() {
-            let mut cells: Vec<GridLineCell> = line
-                .iter()
-                .flat_map(|(attribute, text)| {
-                    let style = self.message_style_id(*attribute);
-                    text.chars().map(move |character| GridLineCell {
-                        text: character.to_string(),
-                        highlight_id: Some(style),
-                        repeat: None,
-                    })
-                })
-                .collect();
+            let mut cells = styled_text_cells(
+                line.iter()
+                    .map(|(attribute, text)| (self.message_style_id(*attribute), text.as_str())),
+            );
             cells.truncate(width as usize);
             // Every cell carries a style: `None` would inherit the previous one.
             cells.resize_with(width as usize, || GridLineCell {
@@ -2383,16 +2366,47 @@ impl Editor {
 ///
 /// Attribute 0 is Neovim's "default": a cell with no style of its own.
 fn styled_cells(content: &StyledContent) -> Vec<GridLineCell> {
-    content
-        .iter()
-        .flat_map(|(attribute, text)| {
-            text.chars().map(move |character| GridLineCell {
+    styled_text_cells(content.iter().map(|(attribute, text)| (*attribute, text.as_str())))
+}
+
+/// Turns styled text into grid cells, one cell per cell Neovim would use.
+///
+/// A character is not a cell. A wide one — a CJK ideograph, an emoji with an emoji
+/// presentation — takes two, and the second is an empty cell: that is how Neovim sends
+/// them, and the renderer draws the glyph across both. A zero-width character (a combining
+/// mark) belongs to the cell before it. One cell per character instead made every following
+/// cell land one place to the left, and drew wide glyphs on top of each other.
+///
+/// Widths come from `unicode-width`, which reads UAX #11 the way 'ambiwidth' does by
+/// default: an ambiguous character is one cell.
+fn styled_text_cells<'a>(runs: impl IntoIterator<Item = (u64, &'a str)>) -> Vec<GridLineCell> {
+    let mut cells: Vec<GridLineCell> = Vec::new();
+    for (style, text) in runs {
+        for character in text.chars() {
+            let width = UnicodeWidthChar::width(character).unwrap_or(1);
+            if width == 0
+                && let Some(cell) = cells.last_mut()
+            {
+                cell.text.push(character);
+                continue;
+            }
+            cells.push(GridLineCell {
                 text: character.to_string(),
-                highlight_id: Some(*attribute),
+                highlight_id: Some(style),
                 repeat: None,
-            })
-        })
-        .collect()
+            });
+            if width == 2 {
+                // The right half of a wide character: it keeps the style, so a background
+                // colour covers both cells, and draws nothing.
+                cells.push(GridLineCell {
+                    text: String::new(),
+                    highlight_id: Some(style),
+                    repeat: None,
+                });
+            }
+        }
+    }
+    cells
 }
 
 fn grid_line_cells_to_text(cells: &[GridLineCell]) -> String {
@@ -2485,5 +2499,44 @@ mod tests {
         assert!(style.colors.background.is_none());
         assert!(!style.bold);
         assert_eq!(None, style.underline);
+    }
+
+    /// Text of the cells, with `.` standing for a cell that draws nothing.
+    fn cells_of(runs: &[(u64, &str)]) -> String {
+        styled_text_cells(runs.iter().copied())
+            .into_iter()
+            .map(|cell| if cell.text.is_empty() { ".".to_string() } else { cell.text })
+            .collect()
+    }
+
+    #[test]
+    fn ascii_text_is_one_cell_per_character() {
+        assert_eq!("abc", cells_of(&[(0, "abc")]));
+    }
+
+    #[test]
+    fn a_wide_character_takes_two_cells() {
+        // The second cell draws nothing: the glyph is drawn across both.
+        assert_eq!("世.a", cells_of(&[(0, "世a")]));
+    }
+
+    #[test]
+    fn a_combining_mark_joins_the_cell_before_it() {
+        assert_eq!("e\u{301}", cells_of(&[(0, "e\u{301}")]));
+    }
+
+    #[test]
+    fn a_combining_mark_with_no_cell_before_it_gets_one_of_its_own() {
+        assert_eq!("\u{301}a", cells_of(&[(0, "\u{301}a")]));
+    }
+
+    #[test]
+    fn every_cell_carries_the_style_of_its_run() {
+        let cells = styled_text_cells([(3, "世"), (7, "b")]);
+
+        assert_eq!(
+            vec![Some(3), Some(3), Some(7)],
+            cells.iter().map(|cell| cell.highlight_id).collect::<Vec<_>>()
+        );
     }
 }
