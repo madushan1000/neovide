@@ -10,6 +10,7 @@ use super::api_info::parse_api_info;
 use super::nvim_dict;
 use super::nvim_exec_output;
 use crate::bridge::NeovimWriter;
+use crate::cmd_line::CmdLineSettings;
 use crate::settings::SettingLocation;
 use crate::settings::Settings;
 use crate::settings::config::config_path;
@@ -85,6 +86,7 @@ pub async fn setup_neovide_specific_state(
             "register_clipboard" => register_clipboard,
             "register_right_click" => register_right_click,
             "remote" => remote,
+            "layout_owned" => settings.get::<CmdLineSettings>().ext_windows,
             "global_variable_settings" => global_variable_settings,
             "option_settings" => option_settings,
         }],

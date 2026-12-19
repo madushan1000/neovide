@@ -355,7 +355,15 @@ impl Application {
     }
 
     fn get_event_deadline(&self) -> Option<Instant> {
-        self.render_states.values().map(|state| self.get_event_deadline_for(state)).min()
+        let render =
+            self.render_states.values().map(|state| self.get_event_deadline_for(state)).min();
+        // A tab waiting to be taken is the other thing this loop has to wake up for: with no
+        // window taking it, the deadline is what turns the drop into a tear-off.
+        match (render, self.window_wrapper.pending_tab_drop_deadline()) {
+            (Some(render), Some(drop)) => Some(render.min(drop)),
+            (deadline, None) => deadline,
+            (None, drop) => drop,
+        }
     }
 
     fn next_control_flow(&self) -> ControlFlow { next_control_flow_for(self.get_event_deadline()) }
@@ -366,6 +374,10 @@ impl Application {
         self.aggregate_should_render().plot_tracy();
         if self.create_window_allowed && self.window_wrapper.has_pending_window_creation() {
             self.window_wrapper.try_create_window(event_loop, &self.proxy);
+        }
+        if self.window_wrapper.expire_pending_tab_drop(event_loop, &self.proxy) {
+            self.sync_render_states();
+            self.mark_should_render_all();
         }
         event_loop.set_control_flow(self.next_control_flow());
     }

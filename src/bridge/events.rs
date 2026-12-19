@@ -241,6 +241,42 @@ pub struct StatuslineStyle {
     pub strikethrough: bool,
 }
 
+/// The reply to a request for the tabs of the client's editor groups.
+///
+/// A tab is a buffer, and a group is a window: Neovim has no per-window buffer list, so
+/// the order is the client's and this is what resolves it against the buffers that still
+/// exist.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Tabs {
+    /// Style of a tab that is not the one the window shows, from `TabLine`.
+    pub tab: StatuslineStyle,
+    /// Style of the tab the window shows, from `TabLineSel`.
+    pub selected: StatuslineStyle,
+    /// Style of the strip past the last tab, from `TabLineFill`.
+    pub fill: StatuslineStyle,
+    pub windows: Vec<WindowTabs>,
+}
+
+/// The tabs one window shows, oldest first.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct WindowTabs {
+    pub window: u64,
+    /// The buffer the window shows, which is the active tab.
+    pub current: u64,
+    pub tabs: Vec<BufferTab>,
+}
+
+/// One tab: a buffer, as it is named on the strip.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct BufferTab {
+    pub buffer: u64,
+    /// The name to draw, without its directory.
+    pub name: String,
+    /// Whether the buffer has unsaved changes.
+    #[serde(default)]
+    pub modified: bool,
+}
+
 /// The reply to a request for the chrome a client-owned layout has to draw.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Statuslines {
@@ -251,6 +287,20 @@ pub struct Statuslines {
     /// The character to fill a separator column with, from `'fillchars'`.
     pub fill: String,
     pub windows: Vec<Statusline>,
+}
+
+/// What a key the client took for the tab strip asks for, on the group a canvas shows.
+///
+/// Not a server event: the tab list is the client's, so walking it, picking from it and
+/// closing out of it all happen here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabCommand {
+    Next,
+    Previous,
+    /// The tab at that position, counted from one as the numbered keys are.
+    Select(u64),
+    /// Closes the tab the group shows, which is a close glyph's job done from the keyboard.
+    Close,
 }
 
 #[derive(Clone, Debug, AsRefStr)]
@@ -572,6 +622,48 @@ pub enum RedrawEvent {
     /// A drag on one of the client's own separator strips. Not a server event: separators
     /// belong to the client, so they are what moves the boundary they draw.
     GutterDrag(GutterDrag),
+    /// The tabs of the client's editor groups, in reply to
+    /// [`crate::bridge::ParallelCommand::Tabs`].
+    Tabs(Tabs),
+    /// The release that ends a press on one of the client's own tab strips.
+    /// Not a server event: the strip and the tabs on it belong to the client.
+    ///
+    /// `from` is the cell the tab was pressed at, which is the tab that moved. `to` is the
+    /// strip and cell the button was let go over, when that was a strip at all: the same
+    /// group is a reorder, another group in the same OS window is a move, and no strip at
+    /// all drops the tab nowhere.
+    TabRelease {
+        window: u64,
+        from: u64,
+        to: Option<(u64, u64)>,
+    },
+    /// A window entered a buffer, reported by the Lua the client installs when it owns the
+    /// layout, rather than read off the tabs reply.
+    ///
+    /// A tab is a buffer the window has shown, and the reply is on a throttle: a buffer that
+    /// comes and goes between two refreshes would never become a tab at all, which is what a
+    /// `:bnext` typed twice in a row looks like. Every entry is reported here as it happens.
+    TabEntered {
+        window: u64,
+        buffer: u64,
+        /// The name the tab is drawn with, `[No Name]` for a buffer without a file.
+        name: String,
+        /// Whether the buffer has unsaved changes, which the tab marks with a `+`.
+        modified: bool,
+    },
+    /// A key the client took for the tab strip, to be run against the group on `canvas`.
+    TabCommand {
+        canvas: u64,
+        command: TabCommand,
+    },
+    /// The window the server made for a torn-off tab, for the canvas opening for it.
+    /// Not a server event: [`crate::bridge::ParallelCommand::TearOffTab`] asked for it.
+    TornOffTab {
+        /// The window the tab left.
+        source: u64,
+        window: u64,
+        canvas: u64,
+    },
 }
 
 /// One step of a drag on a separator strip.

@@ -29,6 +29,7 @@ use super::RedrawEvent;
 use super::Settings;
 use super::StartupMessage;
 use super::Statuslines;
+use super::Tabs;
 use super::set_background_if_allowed;
 use super::show_error_message;
 use super::show_error_status;
@@ -610,6 +611,32 @@ pub enum ParallelCommand {
     Statuslines {
         windows: Vec<u64>,
     },
+    /// Asks Neovim to resolve the tabs of each editor group, given the buffers this client
+    /// has seen in each window, and sends the answer back as [`RedrawEvent::Tabs`].
+    ///
+    /// A tab is a buffer the client remembers, so the list travels with the request: the
+    /// reply is what says which of those buffers still exist and how they are named.
+    Tabs {
+        groups: Vec<(u64, Vec<u64>)>,
+    },
+    /// Makes `buffer` the one window `window` shows: a click on one of the client's tabs.
+    SetWindowBuffer {
+        window: u64,
+        buffer: u64,
+    },
+    /// Closes `window`, which is what closing the last tab of a group that shares its canvas
+    /// with another pane does: the buffer stays open and joins the group's neighbours.
+    CloseWindow {
+        window: u64,
+    },
+    /// Gives a torn-off tab a window of its own: the server splits `window`, the new window
+    /// takes `buffer`, and its handle comes back as [`RedrawEvent::TornOffTab`] so the client
+    /// can put it on the canvas that opened for it.
+    TearOffTab {
+        window: u64,
+        buffer: u64,
+        canvas: u64,
+    },
     /// Reports a click on a statusline strip this client drew: the `%@` item covering
     /// `column` in that window's 'statusline' runs, as it would if Neovim drew the strip.
     StatuslineClick {
@@ -790,8 +817,24 @@ async fn flush_startup_messages(
 }
 
 const STATUSLINES_LUA: &str = include_str!("../../lua/statuslines.lua");
+const TABS_LUA: &str = include_str!("../../lua/tabs.lua");
+const TEAR_OFF_TAB_LUA: &str = include_str!("../../lua/tear_off_tab.lua");
 
 /// Reads the JSON `lua/statuslines.lua` returns.
+fn parse_tabs(value: Value) -> Option<Tabs> {
+    let Value::String(json) = value else {
+        return None;
+    };
+    let json = json.as_str()?;
+    match serde_json::from_str::<Tabs>(json) {
+        Ok(tabs) => Some(tabs),
+        Err(err) => {
+            log::error!("Could not read the tabs reply: {err}");
+            None
+        }
+    }
+}
+
 fn parse_statuslines(value: Value) -> Option<Statuslines> {
     let Value::String(json) = value else {
         return None;
@@ -850,6 +893,53 @@ impl ParallelCommand {
                 .await
                 .context("SetCurrentWindow failed")
                 .map(|_value| ()),
+            ParallelCommand::Tabs { groups } => {
+                let request: Vec<Value> = groups
+                    .into_iter()
+                    .map(|(window, buffers)| {
+                        let buffers = Value::Array(
+                            buffers.into_iter().map(|b| Value::from(b as i64)).collect(),
+                        );
+                        Value::Map(nvim_dict! { "window" => window as i64, "buffers" => buffers })
+                    })
+                    .collect();
+                nvim.exec_lua(TABS_LUA, call_args![Value::Array(request)])
+                    .await
+                    .context("Tabs failed")
+                    .map(|value| {
+                        // The strip is drawn by this client, so the reply is routed back to
+                        // the editor loop rather than used here.
+                        if let Some(tabs) = parse_tabs(value) {
+                            handler.send_redraw_event(RedrawEvent::Tabs(tabs));
+                        }
+                    })
+            }
+            ParallelCommand::SetWindowBuffer { window, buffer } => nvim
+                .exec_lua("vim.api.nvim_win_set_buf(...)", call_args![window as i64, buffer as i64])
+                .await
+                .context("SetWindowBuffer failed")
+                .map(|_value| ()),
+            ParallelCommand::CloseWindow { window } => nvim
+                .exec_lua("vim.api.nvim_win_close(...)", call_args![window as i64, true])
+                .await
+                .context("CloseWindow failed")
+                .map(|_value| ()),
+            ParallelCommand::TearOffTab { window, buffer, canvas } => nvim
+                .exec_lua(TEAR_OFF_TAB_LUA, call_args![window as i64, buffer as i64])
+                .await
+                .context("TearOffTab failed")
+                .map(|value| {
+                    if let Some(torn) = value.as_u64() {
+                        // Both handles travel back: the split event names the new window but
+                        // not the canvas, and this names the canvas but not where the server
+                        // put the window. The editor needs both to place it.
+                        handler.send_redraw_event(RedrawEvent::TornOffTab {
+                            source: window,
+                            window: torn,
+                            canvas,
+                        });
+                    }
+                }),
             ParallelCommand::Statuslines { windows } => {
                 let windows =
                     Value::Array(windows.into_iter().map(|w| Value::from(w as i64)).collect());

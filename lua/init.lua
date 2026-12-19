@@ -5,6 +5,7 @@
 ---@field register_clipboard boolean
 ---@field register_right_click boolean
 ---@field remote boolean
+---@field layout_owned boolean
 ---@field enable_focus_command boolean
 ---@field global_variable_settings string[]
 ---@field option_settings string[]
@@ -22,6 +23,15 @@ vim.g.neovide_version = args.neovide_version
 vim.o.lazyredraw = false
 vim.o.termguicolors = true
 
+-- A client-owned layout switches a window from one buffer to another to change tabs, which
+-- abandons the buffer it showed. Without 'hidden' that is E37 and the tab cannot be opened,
+-- so it is on: the tab strip is the client's, and it is what decides what a window shows.
+if args.layout_owned then
+    vim.o.hidden = true
+    -- Neovim's own tabline is the client's now, so the server keeps no row for it.
+    vim.o.showtabline = 0
+end
+
 local function set_default_window_title()
     local title_info = vim.api.nvim_get_option_info2("title", {})
     local titlestring_info = vim.api.nvim_get_option_info2("titlestring", {})
@@ -38,6 +48,26 @@ set_default_window_title()
 
 local function rpcnotify(method, ...)
     vim.rpcnotify(vim.g.neovide_channel_id, method, ...)
+end
+
+-- A tab is a buffer this window has shown, and the strip is refreshed on a throttle from the
+-- client. A buffer that comes and goes between two refreshes would never become a tab, so
+-- every buffer a window enters is reported as it happens.
+if args.layout_owned then
+    local tabs_group = vim.api.nvim_create_augroup("NeovideTabs", { clear = true })
+
+    vim.api.nvim_create_autocmd({ "BufEnter" }, {
+        group = tabs_group,
+        callback = function(ev)
+            local name = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(ev.buf), ":t")
+            if name == "" then
+                name = "[No Name]"
+            end
+            local loaded = vim.api.nvim_buf_is_loaded(ev.buf)
+            local modified = loaded and vim.bo[ev.buf].modified or false
+            pcall(rpcnotify, "neovide.tab_entered", vim.api.nvim_get_current_win(), ev.buf, name, modified)
+        end,
+    })
 end
 
 local function rpcrequest(method, ...)

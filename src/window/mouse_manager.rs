@@ -25,10 +25,13 @@ use crate::bridge::SerialCommand;
 use crate::bridge::send_ui;
 use crate::cmd_line::CmdLineSettings;
 use crate::editor::CHROME_GRID_BASE;
+use crate::editor::DEFAULT_CANVAS;
+use crate::editor::TABLINE_GRID_BASE;
 use crate::editor::WindowType;
 use crate::editor::is_chrome_grid;
 use crate::editor::is_separator_grid;
 use crate::editor::is_statusline_grid;
+use crate::editor::is_tabline_grid;
 use crate::renderer::MessageSelection;
 use crate::renderer::Renderer;
 use crate::renderer::WindowDrawDetails;
@@ -47,6 +50,24 @@ use crate::window::keyboard_manager::KeyboardManager;
 /// How far apart two clicks on the same statusline can be and still be a double click,
 /// which is what the platform reports as one.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+/// What the pointer is over, from the regions last drawn.
+///
+/// `regions` are in draw order, so the last one holding `position` is the one on top. When
+/// Neovim does the lookup itself the press names grid 0 instead of a window, which is only
+/// correct on the canvas its own tree describes, so `full_region` stands for it.
+fn window_under_pointer<'b>(
+    position: PixelPos<f32>,
+    regions: &'b [WindowDrawDetails],
+    full_region: &'b WindowDrawDetails,
+    neovim_finds_window: bool,
+) -> Option<&'b WindowDrawDetails> {
+    if neovim_finds_window {
+        Some(full_region)
+    } else {
+        regions.iter().rfind(|details| details.region.contains(&position))
+    }
+}
 
 fn mouse_button_to_button_text(mouse_button: MouseButton) -> Option<String> {
     match mouse_button {
@@ -204,6 +225,9 @@ pub struct MouseManager {
 
     has_moved: bool,
     pub window_position: PixelPos<f32>,
+    /// The canvas this OS window shows, which decides who finds the window under the
+    /// pointer. See [`MouseManager::neovim_finds_window`].
+    canvas: u64,
 
     scroll_position: GridPos<f32>,
 
@@ -230,14 +254,30 @@ pub struct MouseManager {
     last_statusline_click: Option<(Instant, u64)>,
     /// Whether the press still open left this OS window, which turns a resize into a move.
     drag_left_window: bool,
+    /// The tab strip press still open, with the tab the user picked.
+    tab_press: Option<TabPress>,
+    /// Whether that press left this OS window, which turns a pick into a tear-off.
+    tab_left_window: bool,
+}
+
+/// A press on a tab, as the strip was drawn: which group and which column.
+///
+/// The buffer is not resolved here: the tabs are the editor's, and it maps the column back
+/// through what it drew. Keeping the column from the press rather than the release means a
+/// small drag is still the tab that was picked.
+#[derive(Clone, Copy, Debug)]
+struct TabPress {
+    window: u64,
+    column: u64,
 }
 
 impl MouseManager {
-    pub fn new(settings: Arc<Settings>) -> MouseManager {
+    pub fn new(settings: Arc<Settings>, canvas: u64) -> MouseManager {
         MouseManager {
             drag_details: None,
             has_moved: false,
             window_position: PixelPos::default(),
+            canvas,
             grid_position: GridPos::default(),
             scroll_position: GridPos::default(),
             touch_position: HashMap::new(),
@@ -250,6 +290,8 @@ impl MouseManager {
             pointer_shape: PointerShape::Configured,
             last_statusline_click: None,
             drag_left_window: false,
+            tab_press: None,
+            tab_left_window: false,
         }
     }
 
@@ -269,6 +311,18 @@ impl MouseManager {
             return None;
         }
         press.grid.checked_sub(CHROME_GRID_BASE)
+    }
+
+    /// The tab dragged out of this window, as the group and the column it was picked at.
+    ///
+    /// Only a press that left the window counts: a press that ends on the strip is a pick,
+    /// and the editor has already been told about it.
+    pub fn take_dropped_tab(&mut self) -> Option<(u64, u64)> {
+        if !self.tab_left_window {
+            return None;
+        }
+        self.tab_left_window = false;
+        self.tab_press.take().map(|press| (press.window, press.column))
     }
 
     fn request_cursor_visible(&mut self, window: &Window) {
@@ -319,26 +373,40 @@ impl MouseManager {
         }
     }
 
+    /// Whether Neovim is the one finding the window under the pointer.
+    ///
+    /// Grid 0 asks Neovim to look the position up in its own frame tree. That tree describes
+    /// one canvas: the one its base grid is drawn on. A canvas this client laid out is not in
+    /// it, so the same position names whichever window happens to sit there on the base grid
+    /// — a press in a torn off window would land in the window it came from. The regions this
+    /// client drew are the only description of those windows, so they decide instead.
+    fn neovim_finds_window(&self) -> bool {
+        self.canvas == DEFAULT_CANVAS
+            && self.settings.get::<WindowSettings>().has_mouse_grid_detection
+    }
+
     pub fn get_window_details_under_mouse<'b>(
         &self,
         editor_state: &'b EditorState<'b>,
     ) -> Option<&'b WindowDrawDetails> {
-        let position = self.window_position;
-        if self.settings.get::<WindowSettings>().has_mouse_grid_detection {
-            Some(&editor_state.full_region)
-        } else {
-            // the rendered window regions are sorted by draw order, so the earlier windows in the
-            // list are drawn under the later ones
-            editor_state.window_regions.iter().rfind(|details| details.region.contains(&position))
-        }
+        window_under_pointer(
+            self.window_position,
+            editor_state.window_regions,
+            &editor_state.full_region,
+            self.neovim_finds_window(),
+        )
     }
 
     fn get_window_details_under_mouse_raw<'b>(
         &self,
         editor_state: &'b EditorState<'b>,
     ) -> Option<&'b WindowDrawDetails> {
-        let position = self.window_position;
-        editor_state.window_regions.iter().rfind(|details| details.region.contains(&position))
+        window_under_pointer(
+            self.window_position,
+            editor_state.window_regions,
+            &editor_state.full_region,
+            false,
+        )
     }
 
     fn get_relative_position_at(
@@ -418,6 +486,16 @@ impl MouseManager {
 
         self.window_position = position;
 
+        // A tab dragged off the strip leaves the window: the release then tears it off into
+        // one of its own. Coming back before letting go is a pick again.
+        if self.tab_press.is_some() {
+            let inside = relative_window_rect.contains(&position);
+            self.tab_left_window = !inside;
+            if !inside {
+                return MessageSelectionEvent::Outside;
+            }
+        }
+
         // A drag on a separator is the client's: it moves the boundary the separator draws,
         // so it neither reaches Neovim nor takes part in window resolution.
         if let Some(press) = self.separator_drag {
@@ -465,7 +543,7 @@ impl MouseManager {
         // If dragging, the relevant window (the one which we send all commands to) is the one
         // which the mouse drag started on. Otherwise its the top rendered window
         let window_details = if let Some(drag_details) = &self.drag_details {
-            if self.settings.get::<WindowSettings>().has_mouse_grid_detection {
+            if self.neovim_finds_window() {
                 Some(&editor_state.full_region)
             } else {
                 editor_state
@@ -604,6 +682,21 @@ impl MouseManager {
         }
 
         let scale = *editor_state.grid_scale;
+        // A tab strip is a row of tabs, not a boundary: a press picks the tab under it. It is
+        // held rather than acted on, because dragging it out of the window tears the tab off
+        // into one of its own. The client drew the tabs, so it is the one that maps a column
+        // back to a buffer.
+        if is_tabline_grid(details.id) {
+            if down {
+                self.tab_press = details.id.checked_sub(TABLINE_GRID_BASE).map(|window| TabPress {
+                    window,
+                    column: strip_cell(self.window_position, details.region.min, scale),
+                });
+                self.tab_left_window = false;
+            }
+            return;
+        }
+
         if down {
             let cells: GridPos<f32> = self.window_position / scale;
             let cell =
@@ -673,6 +766,26 @@ impl MouseManager {
         editor_state: &EditorState,
         neovim_handler: &NeovimHandler,
     ) {
+        // A tab press ends wherever the button is let go, and the release is the whole
+        // gesture: it says which tab was picked, and which strip it was dropped on, if any.
+        // It is taken before the grid under the pointer is, because a drag back into the
+        // text is still the end of a tab press and must not reach Neovim as a mouse release.
+        if !down
+            && mouse_button == MouseButton::Left
+            && let Some(press) = self.tab_press.take()
+        {
+            if !self.enabled {
+                return;
+            }
+            self.tab_left_window = false;
+            neovim_handler.send_redraw_event(RedrawEvent::TabRelease {
+                window: press.window,
+                from: press.column,
+                to: self.strip_under_pointer(editor_state),
+            });
+            return;
+        }
+
         // For some reason pointer down is handled differently from pointer up and drag.
         // Floating windows: relative coordinates are great.
         // Non floating windows: rather than global coordinates, relative are needed
@@ -700,6 +813,13 @@ impl MouseManager {
                     self.get_relative_position(details, editor_state)
                 };
 
+                // Which grid a press named is what decides the window it lands in, so a
+                // press that resolves to the wrong one should say so here.
+                log::trace!(
+                    "mouse {button_text} {action} on grid {} at {position:?}, pointer {:?}",
+                    details.event_grid_id(&self.settings),
+                    self.window_position
+                );
                 send_ui(
                     SerialCommand::MouseButton {
                         button: button_text.clone(),
@@ -752,6 +872,20 @@ impl MouseManager {
                 .map(OverlayEvent::MessageSelection)
                 .unwrap_or_default(),
         }
+    }
+
+    /// The strip the pointer is over, as the group it belongs to and the cell within it.
+    ///
+    /// A release outside every strip — over the text, or off the window — drops the tab
+    /// nowhere, which is why this answers `None` there.
+    fn strip_under_pointer(&self, editor_state: &EditorState) -> Option<(u64, u64)> {
+        let details = self.get_window_details_under_mouse_raw(editor_state)?;
+        if !is_tabline_grid(details.id) {
+            return None;
+        }
+        let window = details.id.checked_sub(TABLINE_GRID_BASE)?;
+        let column = strip_cell(self.window_position, details.region.min, *editor_state.grid_scale);
+        Some((window, column))
     }
 
     fn send_nvim_scroll(
@@ -1031,6 +1165,16 @@ impl MouseManager {
         // A release outside the window never arrives, and leaving the window or losing focus
         // mid-drag takes the pointer away from the separator: either way the drag ends here,
         // so it cannot carry on with no button held.
+        // A tab let go of outside the window is not finished yet: the release still arrives
+        // here, and it is the tear-off. Losing the focus or leaving without having left the
+        // window ends the press as a pick that went nowhere.
+        if self.tab_press.is_some()
+            && !(matches!(event, WindowEvent::CursorLeft { .. }) && self.tab_left_window)
+            && matches!(event, WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false))
+        {
+            self.tab_press = None;
+            self.tab_left_window = false;
+        }
         if matches!(event, WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false))
             && let Some(press) = self.separator_drag.take()
         {
@@ -1150,5 +1294,27 @@ mod tests {
 
         assert_eq!(PointerShape::Configured, boundary_under(at(40.0, 40.0), &regions, ROW));
         assert_eq!(PointerShape::Configured, boundary_under(at(400.0, 400.0), &regions, ROW));
+    }
+
+    #[test]
+    fn a_canvas_neovim_does_not_lay_out_names_its_own_windows() {
+        // Two canvases draw the same coordinates, so the whole-grid region Neovim finds the
+        // window through is the wrong answer for the canvas it does not describe.
+        let regions = vec![region(5, WindowType::Editor, 0.0, 0.0, 16.0, 160.0)];
+        let full = region(0, WindowType::Editor, 0.0, 0.0, 528.0, 320.0);
+
+        let found = window_under_pointer(at(8.0, 40.0), &regions, &full, false);
+
+        assert_eq!(Some(5), found.map(|details| details.id));
+    }
+
+    #[test]
+    fn a_press_neovim_places_itself_names_no_window() {
+        let regions = vec![region(5, WindowType::Editor, 0.0, 0.0, 16.0, 160.0)];
+        let full = region(0, WindowType::Editor, 0.0, 0.0, 528.0, 320.0);
+
+        let found = window_under_pointer(at(8.0, 40.0), &regions, &full, true);
+
+        assert_eq!(Some(0), found.map(|details| details.id));
     }
 }

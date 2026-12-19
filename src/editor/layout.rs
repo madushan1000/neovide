@@ -89,6 +89,8 @@ impl Size {
 /// carve out. These are whole cells, which is the only unit a grid layout has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Chrome {
+    /// Rows above each window, for that window's tab strip.
+    pub tabline: u64,
     /// Rows below each window, for that window's statusline.
     pub statusline: u64,
     /// Cells between side-by-side siblings, for the vertical separator line.
@@ -149,14 +151,21 @@ impl Layout {
     /// Sets how much of every window and of every split is kept for chrome.
     pub fn set_chrome(&mut self, chrome: Chrome) { self.chrome = chrome; }
 
-    /// The part of a window's area that its grid covers: the area minus its statusline.
+    /// The part of a window's area that its grid covers: the area minus its chrome.
     ///
+    /// The tab strip takes rows off the top and the statusline rows off the bottom.
     /// Neovim is told this size, so the text has to fit in it exactly. A window with no
-    /// room to spare keeps one row of text rather than a statusline and no text at all.
+    /// room to spare keeps one row of text rather than chrome and no text at all, and the
+    /// statusline is kept before the tab strip, because it is the older of the two.
     pub fn text_rect(&self, rect: GridRect<u64>) -> GridRect<u64> {
         let height = rect.max.y - rect.min.y;
-        let keep = self.chrome.statusline.min(height.saturating_sub(1));
-        GridRect::from_origin_and_size(rect.min, (rect.max.x - rect.min.x, height - keep).into())
+        let statusline = self.chrome.statusline.min(height.saturating_sub(1));
+        let tabline = self.chrome.tabline.min(height.saturating_sub(1 + statusline));
+        let origin = (rect.min.x, rect.min.y + tabline);
+        GridRect::from_origin_and_size(
+            origin.into(),
+            (rect.max.x - rect.min.x, height - statusline - tabline).into(),
+        )
     }
 
     /// Records that a window exists.
@@ -1111,7 +1120,7 @@ mod tests {
 
     fn with_separators() -> Layout {
         let mut layout = Layout::new();
-        layout.set_chrome(Chrome { statusline: 1, separator: 1 });
+        layout.set_chrome(Chrome { tabline: 0, statusline: 1, separator: 1 });
         layout
     }
 
@@ -1461,7 +1470,7 @@ mod tests {
     #[test]
     fn a_separator_is_kept_between_siblings() {
         let mut layout = Layout::new();
-        layout.set_chrome(Chrome { statusline: 0, separator: 1 });
+        layout.set_chrome(Chrome { tabline: 0, statusline: 0, separator: 1 });
         layout.upsert(1, 2);
         layout.split(1, 2, 4, Edge::Right);
 
@@ -1475,7 +1484,7 @@ mod tests {
     #[test]
     fn a_separator_between_every_pair_of_siblings() {
         let mut layout = Layout::new();
-        layout.set_chrome(Chrome { statusline: 0, separator: 1 });
+        layout.set_chrome(Chrome { tabline: 0, statusline: 0, separator: 1 });
         layout.upsert(1, 2);
         layout.split(1, 2, 4, Edge::Right);
         layout.split(2, 3, 6, Edge::Right);
@@ -1491,7 +1500,7 @@ mod tests {
     #[test]
     fn stacked_windows_need_no_separator() {
         let mut layout = Layout::new();
-        layout.set_chrome(Chrome { statusline: 1, separator: 1 });
+        layout.set_chrome(Chrome { tabline: 0, statusline: 1, separator: 1 });
         layout.upsert(1, 2);
         layout.split(1, 2, 4, Edge::Below);
         layout.settle(CANVAS);
@@ -1508,7 +1517,7 @@ mod tests {
     #[test]
     fn separators_are_the_cells_no_window_gets() {
         let mut layout = Layout::new();
-        layout.set_chrome(Chrome { statusline: 0, separator: 1 });
+        layout.set_chrome(Chrome { tabline: 0, statusline: 0, separator: 1 });
         layout.upsert(1, 2);
         layout.split(1, 2, 4, Edge::Right);
         layout.split(2, 3, 6, Edge::Right);
@@ -1531,7 +1540,7 @@ mod tests {
     #[test]
     fn a_statusline_is_kept_below_every_window() {
         let mut layout = Layout::new();
-        layout.set_chrome(Chrome { statusline: 1, separator: 0 });
+        layout.set_chrome(Chrome { tabline: 0, statusline: 1, separator: 0 });
         layout.upsert(1, 2);
         layout.split(1, 2, 4, Edge::Below);
         layout.settle(CANVAS);
@@ -1548,9 +1557,45 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_strip_is_kept_above_every_window() {
+        let mut layout = Layout::new();
+        layout.set_chrome(Chrome { tabline: 1, statusline: 1, separator: 0 });
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Below);
+        layout.settle(CANVAS);
+
+        for grid in [2, 4] {
+            let area = layout.rects(CANVAS)[&grid];
+            let text = layout.text_rect(area);
+            // The row above the text is the strip, the row below it the statusline.
+            assert_eq!(area.min.y + 1, text.min.y);
+            assert_eq!(area.max.y - 1, text.max.y);
+            assert_eq!(10, text.max.y - text.min.y);
+        }
+    }
+
+    #[test]
+    fn a_window_with_room_for_one_row_keeps_its_statusline_first() {
+        let mut layout = Layout::new();
+        layout.set_chrome(Chrome { tabline: 1, statusline: 1, separator: 0 });
+        layout.upsert(1, 2);
+
+        // Two rows: the statusline is older than the tab strip, so it is the one kept, and
+        // the text still gets a row of its own.
+        let text = layout.text_rect(layout.rects(Size::new(80, 2))[&2]);
+        assert_eq!(0, text.min.y);
+        assert_eq!(1, text.max.y);
+
+        // One row cannot hold chrome and text: the text stays.
+        let text = layout.text_rect(layout.rects(Size::new(80, 1))[&2]);
+        assert_eq!(0, text.min.y);
+        assert_eq!(1, text.max.y);
+    }
+
+    #[test]
     fn a_window_too_short_to_have_a_statusline_keeps_its_text() {
         let mut layout = Layout::new();
-        layout.set_chrome(Chrome { statusline: 1, separator: 0 });
+        layout.set_chrome(Chrome { tabline: 0, statusline: 1, separator: 0 });
         layout.upsert(1, 2);
 
         // One row: a statusline here would leave nothing to show.
@@ -1569,7 +1614,7 @@ mod tests {
         layout.upsert(1, 2);
         layout.split(1, 2, 4, Edge::Right);
         layout.split(2, 3, 6, Edge::Right);
-        layout.set_chrome(Chrome { statusline: 0, separator: 1 });
+        layout.set_chrome(Chrome { tabline: 0, statusline: 0, separator: 1 });
         // A pane out of proportion, then a request for the sizes back.
         layout.resize(4, Size::new(60, 24));
         layout.settle(CANVAS);
@@ -1599,7 +1644,7 @@ mod tests {
     #[test]
     fn resizing_a_nested_window_moves_its_whole_column() {
         let mut layout = Layout::new();
-        layout.set_chrome(Chrome { statusline: 0, separator: 1 });
+        layout.set_chrome(Chrome { tabline: 0, statusline: 0, separator: 1 });
         layout.upsert(1, 2);
         layout.split(1, 2, 4, Edge::Right);
         // The right column holds two stacked windows; the left column one.
@@ -1629,7 +1674,7 @@ mod tests {
         layout.upsert(1, 2);
         layout.split(1, 2, 4, Edge::Right);
         layout.split(2, 3, 6, Edge::Right);
-        layout.set_chrome(Chrome { statusline: 0, separator: 1 });
+        layout.set_chrome(Chrome { tabline: 0, statusline: 0, separator: 1 });
         layout.settle(CANVAS);
 
         // The middle window goes to the far left.

@@ -51,6 +51,10 @@ pub enum WindowCommand {
     ListAvailableFonts,
     FocusWindow,
     Minimize,
+    /// Closes the OS window showing the canvas this is addressed to, as its own close
+    /// button would: the windows on that canvas merge back into another one, or the session
+    /// ends when it was the last. Sent when a group's last tab is closed.
+    CloseGroup,
     ThemeChanged(Option<Theme>),
     #[cfg(windows)]
     RegisterRightClick,

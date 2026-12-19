@@ -64,43 +64,48 @@ local result = {
 }
 
 for _, win in ipairs(windows) do
-  local statusline = vim.wo[win].statusline
-  if statusline == '' then
-    statusline = vim.o.statusline
-  end
-
-  local ok, evaluated = pcall(vim.api.nvim_eval_statusline, statusline, {
-    winid = win,
-    highlights = true,
-  })
-
-  if ok then
-    local text = evaluated.str or ''
-    local highlights = evaluated.highlights or {}
-    local runs = {}
-    local styles = {}
-
-    local function push(group, from, to)
-      if from > to then
-        return
-      end
-      if win ~= current and inactive[group] then
-        group = inactive[group]
-      end
-      styles[group] = styles[group] or style_of(group)
-      runs[#runs + 1] = { text = string.sub(text, from, to), style = styles[group] }
+  -- The list comes from the client's tree, which can still name a window Neovim closed
+  -- before the request arrived. Neovim is the one that decides, and asking about a window
+  -- that is gone fails the whole reply instead of dropping one statusline.
+  if vim.api.nvim_win_is_valid(win) then
+    local statusline = vim.wo[win].statusline
+    if statusline == '' then
+      statusline = vim.o.statusline
     end
 
-    if #highlights == 0 then
-      push('StatusLine', 1, #text)
-    else
-      for i, highlight in ipairs(highlights) do
-        local to = (highlights[i + 1] and highlights[i + 1].start) or #text
-        push(highlight.group, highlight.start + 1, to)
-      end
-    end
+    local ok, evaluated = pcall(vim.api.nvim_eval_statusline, statusline, {
+      winid = win,
+      highlights = true,
+    })
 
-    result.windows[#result.windows + 1] = { window = win, runs = runs }
+    if ok then
+      local text = evaluated.str or ''
+      local highlights = evaluated.highlights or {}
+      local runs = {}
+      local styles = {}
+
+      local function push(group, from, to)
+        if from > to then
+          return
+        end
+        if win ~= current and inactive[group] then
+          group = inactive[group]
+        end
+        styles[group] = styles[group] or style_of(group)
+        runs[#runs + 1] = { text = string.sub(text, from, to), style = styles[group] }
+      end
+
+      if #highlights == 0 then
+        push('StatusLine', 1, #text)
+      else
+        for i, highlight in ipairs(highlights) do
+          local to = (highlights[i + 1] and highlights[i + 1].start) or #text
+          push(highlight.group, highlight.start + 1, to)
+        end
+      end
+
+      result.windows[#result.windows + 1] = { window = win, runs = runs }
+    end
   end
 end
 
