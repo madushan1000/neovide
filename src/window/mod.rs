@@ -2,8 +2,6 @@ mod application;
 mod error_window;
 mod events;
 mod keyboard_manager;
-#[cfg(target_os = "macos")]
-pub mod macos;
 mod mouse_manager;
 mod settings;
 mod setup;
@@ -14,14 +12,10 @@ pub use application::ShouldRender;
 pub use error_window::show_error_window;
 pub use events::EventPayload;
 pub use events::EventTarget;
-#[cfg(target_os = "macos")]
-pub use events::ForceClickKind;
-#[cfg(target_os = "macos")]
-pub use events::MacShortcutCommand;
 #[allow(unused_imports)]
 pub use events::Pressure;
 pub use events::ProgressBarUpdate;
-pub use events::RouteId;
+pub use events::SessionId;
 pub use events::UserEvent;
 pub use events::WindowCommand;
 use keyboard_manager::KeyboardManager;

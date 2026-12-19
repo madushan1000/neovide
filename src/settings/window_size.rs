@@ -69,11 +69,11 @@ pub fn load_last_window_settings() -> Result<PersistentWindowSettings, String> {
 }
 
 pub fn save_window_size(window_wrapper: &WinitWindowWrapper, settings: &Settings) {
-    if window_wrapper.routes.is_empty() {
+    if window_wrapper.views.is_empty() {
         return;
     }
     let window_id = window_wrapper.get_focused_route().unwrap();
-    let route = window_wrapper.routes.get(&window_id).unwrap();
+    let route = window_wrapper.views.get(&window_id).unwrap();
     let window = route.window.winit_window.clone();
 
     // Don't save the window size when the window is minimized, since the size can be 0

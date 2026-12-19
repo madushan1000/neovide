@@ -10,6 +10,7 @@ mod scrollbar;
 mod style;
 mod window;
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -28,7 +29,7 @@ use layout::Axis;
 use layout::Chrome;
 use layout::Edge;
 use layout::Layout;
-use layout::Size;
+pub use layout::Size;
 use log::debug;
 use log::error;
 use log::trace;
@@ -46,6 +47,7 @@ use skia_safe::Color4f;
 pub use style::Colors;
 pub use style::Style;
 pub use style::UnderlineStyle;
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
 use unicode_width::UnicodeWidthChar;
 pub use window::*;
@@ -83,7 +85,7 @@ use crate::settings::Settings;
 use crate::units::GridRect;
 use crate::units::GridSize;
 use crate::window::EventPayload;
-use crate::window::RouteId;
+use crate::window::SessionId;
 use crate::window::UserEvent;
 use crate::window::WindowCommand;
 use crate::window::WindowSettings;
@@ -272,13 +274,79 @@ fn style_from(statusline: StatuslineStyle) -> Style {
     style
 }
 
+/// The canvas a session starts with: the one OS window showing the layout.
+pub(crate) const DEFAULT_CANVAS: u64 = 0;
+
+/// A tiling area the client owns.
+///
+/// The tree of windows tiled over it, and the extent of the grid space it fills. Neovim
+/// has one layout for the whole UI, so a canvas is the client's way of saying where part
+/// of that layout is shown — one per OS window once several of them share a connection.
+struct Canvas {
+    layout: Layout,
+    /// Extent of the default grid of the OS window showing this canvas.
+    size: Size,
+}
+
+/// A request from the window layer, which is where OS windows live.
+///
+/// The editor owns the layout, but only the window layer knows how many OS windows show it
+/// and how big they are. These are the operations that need both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorCommand {
+    /// A canvas exists in some window, with this much grid space to tile.
+    SetCanvasSize { canvas: u64, size: Size },
+    /// Put the window the cursor is in on `canvas`, out of whichever one it is on now.
+    MoveCurrentWindowToCanvas(u64),
+    /// Every window on `from` moves to `into`, and `from` stops existing.
+    MergeCanvas { from: u64, into: u64 },
+}
+
+/// What the editor thread reads: Neovim's redraw stream, and commands from the client.
+#[derive(Clone, Debug)]
+pub enum EditorEvent {
+    Redraw(RedrawEvent),
+    Command(EditorCommand),
+}
+
+/// The way to command a running editor, from the thread that owns OS windows.
+#[derive(Clone)]
+pub struct EditorCommands(UnboundedSender<EditorEvent>);
+
+impl EditorCommands {
+    pub fn send(&self, command: EditorCommand) {
+        let _ = self.0.send(EditorEvent::Command(command));
+    }
+}
+
+impl AsRef<str> for EditorEvent {
+    fn as_ref(&self) -> &str {
+        match self {
+            EditorEvent::Redraw(_) => "redraw",
+            EditorEvent::Command(_) => "command",
+        }
+    }
+}
+
+/// A running editor: the way to talk to Neovim through it, and to command it.
+#[derive(Clone)]
+pub struct EditorHandle {
+    pub handler: NeovimHandler,
+    pub commands: EditorCommands,
+}
+
 pub struct Editor {
     pub windows: HashMap<u64, Window>,
-    /// The window tree, owned by the client when `ext_windows` is on.
-    layout: Layout,
+    /// The tiling areas this client owns, by canvas id.
+    ///
+    /// A client-owned layout describes one canvas: the tree of windows tiled over it and
+    /// the extent of the grid space it fills. Showing the layout in several OS windows
+    /// means several canvases over the one connection, which is why this is a set rather
+    /// than a pair of fields. Everything drawn today belongs to [`DEFAULT_CANVAS`].
+    canvases: BTreeMap<u64, Canvas>,
+    /// The canvas each tiled grid is laid out on.
+    canvas_of_grid: HashMap<u64, u64>,
     ext_windows: bool,
-    /// Extent of the default grid: the canvas the layout tiles.
-    canvas: Size,
     /// Sizes already reported to Neovim, so an unchanged rectangle is not re-sent.
     reported_sizes: HashMap<u64, Size>,
     /// Style of the band behind a statusline, from the `StatusLine` group.
@@ -335,7 +403,7 @@ pub struct Editor {
     pub ui_ready: bool,
     startup_message_capture: StartupMessageCapture,
     event_loop_proxy: EventLoopProxy<EventPayload>,
-    route_id: RouteId,
+    session_id: SessionId,
     #[allow(dead_code)]
     settings: Arc<Settings>,
     composition_order: u64,
@@ -358,7 +426,7 @@ pub struct Editor {
 
 impl Editor {
     pub fn new(
-        route_id: RouteId,
+        session_id: SessionId,
         event_loop_proxy: EventLoopProxy<EventPayload>,
         settings: Arc<Settings>,
     ) -> Self {
@@ -369,11 +437,12 @@ impl Editor {
             // by this client: Neovim sends no chrome under a client-owned layout.
             layout.set_chrome(Chrome { statusline: 1, separator: 1 });
         }
+        let canvas = Canvas { layout, size: Size::default() };
         Editor {
             windows: HashMap::new(),
-            layout,
+            canvases: BTreeMap::from([(DEFAULT_CANVAS, canvas)]),
+            canvas_of_grid: HashMap::new(),
             ext_windows,
-            canvas: Size::default(),
             reported_sizes: HashMap::new(),
             statusline_band: StatuslineStyle::default(),
             separator_style: StatuslineStyle::default(),
@@ -420,20 +489,55 @@ impl Editor {
             startup_message_capture: StartupMessageCapture::Finished,
             settings,
             event_loop_proxy,
-            route_id,
+            session_id,
             composition_order: 0,
             intro_message_extender: IntroMessageExtender::new(),
         }
     }
 
     fn send_window_command(&self, command: WindowCommand) {
-        let payload = EventPayload::for_route(UserEvent::WindowCommand(command), self.route_id);
+        let payload = EventPayload::for_route(UserEvent::WindowCommand(command), self.session_id);
         let _ = self.event_loop_proxy.send_event(payload);
     }
 
     fn send_draw_batch(&self, batch: Vec<DrawCommand>) {
-        let payload = EventPayload::for_route(batch.into(), self.route_id);
-        let _ = self.event_loop_proxy.send_event(payload);
+        for (canvas, commands) in self.split_by_canvas(batch) {
+            self.send_canvas_batch(canvas, commands);
+        }
+    }
+
+    /// Sends a batch to one canvas, whatever grid mapping says.
+    ///
+    /// Needed when a grid and the pixels it left point at different canvases, such as
+    /// the batch that clears a window off the canvas it was moved away from.
+    fn send_canvas_batch(&self, canvas: u64, commands: Vec<DrawCommand>) {
+        if commands.is_empty() {
+            return;
+        }
+        let _ = self.event_loop_proxy.send_event(EventPayload::for_canvas(commands.into(), canvas));
+    }
+
+    /// Splits a batch into one batch per canvas.
+    ///
+    /// A grid command goes to the canvas that grid is laid out on. Everything else is the
+    /// route's own state — the cursor, styles, fonts, the mode, `UIReady` — which every
+    /// canvas draws, so it is copied into each batch. Order within a canvas is the order
+    /// Neovim produced: a command is appended where it appeared.
+    fn split_by_canvas(&self, batch: Vec<DrawCommand>) -> Vec<(u64, Vec<DrawCommand>)> {
+        let mut per_canvas: BTreeMap<u64, Vec<DrawCommand>> = BTreeMap::new();
+        for command in batch {
+            match &command {
+                DrawCommand::Window { grid_id, .. } => {
+                    per_canvas.entry(self.canvas_id_of(*grid_id)).or_default().push(command);
+                }
+                _ => {
+                    for canvas in self.canvases.keys() {
+                        per_canvas.entry(*canvas).or_default().push(command.clone());
+                    }
+                }
+            }
+        }
+        per_canvas.into_iter().collect()
     }
 
     fn update_window_viewport(&mut self, grid: u64, viewport: WindowViewport) {
@@ -580,7 +684,7 @@ impl Editor {
                 tracy_zone!("EditorResize");
                 self.resize_window(grid, width, height);
                 if grid == BASE_GRID_ID && self.ext_windows {
-                    self.canvas = Size::new(width, height);
+                    self.canvas_mut(DEFAULT_CANVAS).size = Size::new(width, height);
                     self.apply_layout();
                 }
             }
@@ -659,9 +763,11 @@ impl Editor {
                     // The position and size are computed from Neovim's frame tree, which
                     // does not describe this layout: the event only says the window
                     // exists, and the tree places it.
-                    if !self.layout.upsert(window, grid) {
+                    let canvas = self.canvas_id_of(grid);
+                    if !self.canvas_mut(canvas).layout.upsert(window, grid) {
                         debug!("win_pos for unplaced window {window} (grid {grid})");
                     }
+                    self.canvas_of_grid.insert(grid, canvas);
                     self.apply_layout();
                 } else {
                     self.set_window_position(
@@ -710,7 +816,7 @@ impl Editor {
             }
             RedrawEvent::WindowHide { grid } => {
                 tracy_zone!("EditorWindowHide");
-                if self.ext_windows && self.layout.remove(grid) {
+                if self.ext_windows && self.remove_from_canvas(grid) {
                     self.apply_layout();
                 }
                 let window = self.windows.get_mut(&grid);
@@ -917,7 +1023,7 @@ impl Editor {
     }
 
     fn close_window(&mut self, grid: u64) {
-        if self.ext_windows && self.layout.remove(grid) {
+        if self.ext_windows && self.remove_from_canvas(grid) {
             self.apply_layout();
         }
         #[cfg(target_os = "macos")]
@@ -974,17 +1080,22 @@ impl Editor {
                     warn!("unknown split direction {flags}, rebuilding from the window set");
                     return;
                 };
-                if !self.layout.split(win1, win2, grid2, edge) {
+                let canvas = self.canvas_id_of_window(win1);
+                if !self.canvas_mut(canvas).layout.split(win1, win2, grid2, edge) {
                     // The window that was split is not in the tree, so there is no place
                     // to put the new one. Keep it visible instead of losing it.
                     warn!("split of window {win1}, which is not in the layout");
-                    self.layout.upsert(win2, grid2);
+                    self.canvas_mut(canvas).layout.upsert(win2, grid2);
                 }
+                self.canvas_of_grid.insert(grid2, canvas);
                 self.apply_layout();
             }
             WindowLayoutRequest::LayoutReset { .. } => {
                 // The visible set was replaced; the windows that follow are a new tree.
-                self.layout.clear();
+                for canvas in self.canvases.values_mut() {
+                    canvas.layout.clear();
+                }
+                self.canvas_of_grid.clear();
             }
             WindowLayoutRequest::MoveCursor { direction, count } => {
                 if let Some(edge) = Edge::from_flags(direction) {
@@ -996,28 +1107,34 @@ impl Editor {
             // disagree. None of them is a size the client has to invent — `Resize` is
             // the size the server would have used, and the rest are pure reordering.
             WindowLayoutRequest::Resize { grid, width, height, .. } => {
-                if self.layout.resize(grid, Size::new(width, height)) {
+                let canvas = self.canvas_id_of(grid);
+                if self.canvas_mut(canvas).layout.resize(grid, Size::new(width, height)) {
                     self.apply_layout();
                 }
             }
             WindowLayoutRequest::ResizeEqual => {
-                self.layout.equalize();
+                for canvas in self.canvases.values_mut() {
+                    canvas.layout.equalize();
+                }
                 self.apply_layout();
             }
             WindowLayoutRequest::Move { grid, flags, .. } => {
+                let canvas = self.canvas_id_of(grid);
                 if let Some(edge) = Edge::from_flags(flags)
-                    && self.layout.move_to_edge(grid, edge)
+                    && self.canvas_mut(canvas).layout.move_to_edge(grid, edge)
                 {
                     self.apply_layout();
                 }
             }
             WindowLayoutRequest::Exchange { grid, count, .. } => {
-                if self.layout.exchange(grid, count) {
+                let canvas = self.canvas_id_of(grid);
+                if self.canvas_mut(canvas).layout.exchange(grid, count) {
                     self.apply_layout();
                 }
             }
             WindowLayoutRequest::Rotate { grid, direction, count, .. } => {
-                if self.layout.rotate(grid, direction, count) {
+                let canvas = self.canvas_id_of(grid);
+                if self.canvas_mut(canvas).layout.rotate(grid, direction, count) {
                     self.apply_layout();
                 }
             }
@@ -1036,15 +1153,19 @@ impl Editor {
         };
         // The cursor is what decides between windows on the same edge, so pass it along
         // in canvas cells rather than grid cells.
-        let origin = self
+        let canvas_id = self.canvas_id_of(from);
+        let Some(canvas) = self.canvases.get(&canvas_id) else {
+            return;
+        };
+        let area = self.layout_canvas(canvas_id);
+        let origin = canvas
             .layout
-            .rects(self.layout_canvas())
+            .rects(area)
             .get(&from)
             .map(|rect| (rect.min.x, rect.min.y))
             .unwrap_or((0, 0));
         let cursor = (origin.0 + self.current_cell.0, origin.1 + self.current_cell.1);
-        let Some(window) = self.layout.neighbor(self.layout_canvas(), from, edge, count, cursor)
-        else {
+        let Some(window) = canvas.layout.neighbor(area, from, edge, count, cursor) else {
             return;
         };
         let Some(handler) = get_active_handler() else {
@@ -1053,14 +1174,122 @@ impl Editor {
         send_ui(ParallelCommand::SetCurrentWindow { window }, &handler);
     }
 
-    /// The area windows are laid out in: the canvas minus the rows kept for the command
-    /// line.
+    /// The area windows are laid out in on canvas `id`: the canvas minus the rows kept
+    /// for the command line.
     ///
     /// Neovim still draws the command line (into the message grid) at the bottom of the
     /// canvas, so those rows are not the layout's to fill. Once the cmdline is drawn from
     /// `ext_cmdline` this stays the same; only the drawing changes hands.
-    fn layout_canvas(&self) -> Size {
-        Size::new(self.canvas.width, self.canvas.height.saturating_sub(CMDLINE_ROWS))
+    fn layout_canvas(&self, id: u64) -> Size {
+        let size = self.canvases.get(&id).map_or_else(Size::default, |canvas| canvas.size);
+        Size::new(size.width, size.height.saturating_sub(CMDLINE_ROWS))
+    }
+
+    /// The canvas `grid` is laid out on.
+    fn canvas_id_of(&self, grid: u64) -> u64 {
+        self.canvas_of_grid.get(&grid).copied().unwrap_or(DEFAULT_CANVAS)
+    }
+
+    /// Canvas `id`, created if it did not exist yet.
+    fn canvas_mut(&mut self, id: u64) -> &mut Canvas {
+        self.canvases
+            .entry(id)
+            .or_insert_with(|| Canvas { layout: Layout::new(), size: Size::default() })
+    }
+
+    /// Takes `grid` out of the tree, wherever it was.
+    fn remove_from_canvas(&mut self, grid: u64) -> bool {
+        let canvas = self.canvas_id_of(grid);
+        let removed =
+            self.canvases.get_mut(&canvas).is_some_and(|canvas| canvas.layout.remove(grid));
+        if removed {
+            self.canvas_of_grid.remove(&grid);
+        }
+        removed
+    }
+
+    /// Puts the tree leaf of `grid` on `canvas`.
+    ///
+    /// Window handles are Neovim's, not a canvas's, so a window changes canvas without the
+    /// server hearing about it: the leaf leaves one tree and joins the other, and the next
+    /// layout pass gives it a rectangle there. Which OS window shows that canvas is the
+    /// caller's business.
+    fn move_to_canvas(&mut self, grid: u64, canvas: u64) -> bool {
+        let from = self.canvas_id_of(grid);
+        if from == canvas {
+            return false;
+        }
+        let Some(window) = self.canvases.get(&from).and_then(|state| state.layout.window(grid))
+        else {
+            return false;
+        };
+        if let Some(source) = self.canvases.get_mut(&from) {
+            source.layout.remove(grid);
+        }
+        // The window is no longer part of `from`: what it drew there is still on screen,
+        // so it is closed on the canvas it left rather than redrawn on the one it joined.
+        self.send_canvas_batch(
+            from,
+            vec![DrawCommand::Window { grid_id: grid, command: WindowDrawCommand::Close }],
+        );
+        let moved = self.canvas_mut(canvas).layout.upsert(window, grid);
+        if !moved {
+            return false;
+        }
+        self.canvas_of_grid.insert(grid, canvas);
+        self.apply_layout();
+        true
+    }
+
+    /// Applies a request from the window layer.
+    fn handle_command(&mut self, command: EditorCommand) {
+        match command {
+            EditorCommand::SetCanvasSize { canvas, size } => {
+                self.canvas_mut(canvas).size = size;
+                self.apply_layout();
+            }
+            EditorCommand::MoveCurrentWindowToCanvas(canvas) => {
+                let Some(grid) = self.current_grid else {
+                    return;
+                };
+                self.move_to_canvas(grid, canvas);
+            }
+            EditorCommand::MergeCanvas { from, into } => {
+                let grids: Vec<(u64, u64)> = self
+                    .canvases
+                    .get(&from)
+                    .map(|state| {
+                        state
+                            .layout
+                            .leaves()
+                            .into_iter()
+                            .map(|leaf| (leaf.grid, leaf.window))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if grids.is_empty() {
+                    self.canvases.remove(&from);
+                    return;
+                }
+                for (grid, window) in grids {
+                    if let Some(source) = self.canvases.get_mut(&from) {
+                        source.layout.remove(grid);
+                    }
+                    self.canvas_mut(into).layout.upsert(window, grid);
+                    self.canvas_of_grid.insert(grid, into);
+                }
+                self.canvases.remove(&from);
+                self.apply_layout();
+            }
+        }
+    }
+
+    /// The canvas holding `window`, for a tree operation that only knows the handle.
+    fn canvas_id_of_window(&self, window: u64) -> u64 {
+        self.canvases
+            .iter()
+            .find_map(|(id, canvas)| canvas.layout.holds(window).then_some(*id))
+            .unwrap_or(DEFAULT_CANVAS)
     }
 
     /// Places every window from the tree, and tells Neovim the sizes it chose.
@@ -1071,22 +1300,49 @@ impl Editor {
     /// is drawn. Only the text area is reported — the statusline row below each window
     /// belongs to the client — and sizes that were already reported are not sent again.
     fn apply_layout(&mut self) {
-        let canvas = self.layout_canvas();
+        let canvases: Vec<u64> = self.canvases.keys().copied().collect();
+        for id in canvases {
+            self.apply_canvas(id);
+        }
+
+        // The strips hang off the same rectangles, so they are redrawn whenever the layout
+        // is. The text comes from the cache: asking Neovim here would be an RPC per layout
+        // pass, and every RPC can dirty the screen, which is a loop rather than a refresh
+        // (`refresh_statuslines` throttles it, from `Flush`).
+        self.refresh_statuslines();
+        self.draw_statuslines();
+        self.draw_footer();
+    }
+
+    /// Places the windows of canvas `id`, and tells Neovim the sizes it chose.
+    fn apply_canvas(&mut self, id: u64) {
+        let canvas = self.layout_canvas(id);
         if canvas.width == 0 || canvas.height == 0 {
             return;
         }
 
-        let rects = self.layout.settle(canvas);
-        let leaves = self.layout.leaves();
+        let (rects, leaves) = {
+            let Some(state) = self.canvases.get_mut(&id) else {
+                return;
+            };
+            let rects = state.layout.settle(canvas);
+            let leaves = state.layout.leaves();
+            (rects, leaves)
+        };
         if self.applied_rects.as_ref() != Some(&rects) {
-            trace!("apply_layout canvas={canvas:?} leaves={leaves:?} rects={rects:?}");
+            trace!("apply_layout canvas={id} size={canvas:?} leaves={leaves:?} rects={rects:?}");
             self.applied_rects = Some(rects.clone());
         }
         for leaf in leaves {
             let Some(area) = rects.get(&leaf.grid) else {
                 continue;
             };
-            let text = self.layout.text_rect(*area);
+            let text = {
+                let Some(state) = self.canvases.get(&id) else {
+                    return;
+                };
+                state.layout.text_rect(*area)
+            };
             self.set_window_position(
                 leaf.grid,
                 TiledWindowLayout { window: leaf.window, rect: text },
@@ -1111,14 +1367,6 @@ impl Editor {
                 );
             }
         }
-
-        // The strips hang off the same rectangles, so they are redrawn whenever the layout
-        // is. The text comes from the cache: asking Neovim here would be an RPC per layout
-        // pass, and every RPC can dirty the screen, which is a loop rather than a refresh
-        // (`refresh_statuslines` throttles it, from `Flush`).
-        self.refresh_statuslines();
-        self.draw_statuslines();
-        self.draw_footer();
     }
 
     /// Asks Neovim for the statuslines of the current windows, unless they were just
@@ -1138,7 +1386,11 @@ impl Editor {
         if !self.ext_windows {
             return;
         }
-        let windows: Vec<u64> = self.layout.leaves().iter().map(|leaf| leaf.window).collect();
+        let windows: Vec<u64> = self
+            .canvases
+            .values()
+            .flat_map(|canvas| canvas.layout.leaves().into_iter().map(|leaf| leaf.window))
+            .collect();
         if windows.is_empty() {
             return;
         }
@@ -1154,7 +1406,7 @@ impl Editor {
     /// Neovim sends no statusline rows under a client-owned layout, so the text, its
     /// highlights and the band behind it are all drawn here.
     fn draw_statuslines(&mut self) {
-        if !self.ext_windows || self.canvas.width == 0 {
+        if !self.ext_windows || self.canvases.values().all(|canvas| canvas.size.width == 0) {
             return;
         }
         if self.statuslines.is_empty() {
@@ -1164,35 +1416,66 @@ impl Editor {
 
         let band = self.style_id(self.statusline_band);
 
-        let canvas = self.layout_canvas();
-        let rects = self.layout.rects(canvas);
-        let leaves = self.layout.leaves();
         let mut drawn = HashSet::new();
+        let canvases: Vec<u64> = self.canvases.keys().copied().collect();
+        for id in canvases {
+            self.draw_canvas_statuslines(id, band, &mut drawn);
+        }
 
-        for leaf in &leaves {
-            let Some(area) = rects.get(&leaf.grid).copied() else {
-                continue;
+        let stale: Vec<u64> = self.statusline_strips.difference(&drawn).copied().collect();
+        for window in stale {
+            let grid = CHROME_GRID_BASE + window;
+            if let Some(strip) = self.windows.remove(&grid) {
+                strip.close(&mut self.draw_command_batcher);
+            }
+        }
+        self.statusline_strips = drawn;
+        self.statuslines
+            .retain(|window, _| self.canvases.values().any(|canvas| canvas.layout.holds(*window)));
+        self.draw_separators();
+    }
+
+    /// Draws the statusline strips of canvas `id`, adding their windows to `drawn`.
+    fn draw_canvas_statuslines(&mut self, id: u64, band: u64, drawn: &mut HashSet<u64>) {
+        let area_of_canvas = self.layout_canvas(id);
+        // Where each strip goes, taken before anything is drawn: the layout and the
+        // drawing state are both on the editor.
+        let strips: Vec<(u64, GridRect<u64>, u64, u64)> = {
+            let Some(canvas) = self.canvases.get(&id) else {
+                return;
             };
-            let text = self.layout.text_rect(area);
-            // No row was kept: the window is too short to have a statusline.
-            if text.max.y >= area.max.y {
-                continue;
-            }
-            let width = text.max.x - text.min.x;
-            let height = area.max.y - text.max.y;
-            if width == 0 {
-                continue;
-            }
+            let rects = canvas.layout.rects(area_of_canvas);
+            canvas
+                .layout
+                .leaves()
+                .into_iter()
+                .filter_map(|leaf| {
+                    let area = rects.get(&leaf.grid).copied()?;
+                    let text = canvas.layout.text_rect(area);
+                    // No row was kept: the window is too short to have a statusline.
+                    if text.max.y >= area.max.y {
+                        return None;
+                    }
+                    let width = text.max.x - text.min.x;
+                    let height = area.max.y - text.max.y;
+                    if width == 0 {
+                        return None;
+                    }
+                    let rect = GridRect::from_origin_and_size(
+                        (text.min.x, text.max.y).into(),
+                        (width, height).into(),
+                    );
+                    Some((leaf.window, rect, width, height))
+                })
+                .collect()
+        };
 
-            let rect = GridRect::from_origin_and_size(
-                (text.min.x, text.max.y).into(),
-                (width, height).into(),
-            );
-            let grid = CHROME_GRID_BASE + leaf.window;
-            drawn.insert(leaf.window);
+        for (window, rect, width, height) in strips {
+            let grid = CHROME_GRID_BASE + window;
+            drawn.insert(window);
 
             self.set_chrome_position(grid, rect);
-            let runs = self.statuslines.get(&leaf.window).cloned().unwrap_or_default();
+            let runs = self.statuslines.get(&window).cloned().unwrap_or_default();
             let mut cells = styled_text_cells(
                 runs.iter().map(|run| (self.style_id(run.style), run.text.as_str())),
             );
@@ -1219,17 +1502,6 @@ impl Editor {
                 }
             }
         }
-
-        let stale: Vec<u64> = self.statusline_strips.difference(&drawn).copied().collect();
-        for window in stale {
-            let grid = CHROME_GRID_BASE + window;
-            if let Some(strip) = self.windows.remove(&grid) {
-                strip.close(&mut self.draw_command_batcher);
-            }
-        }
-        self.statusline_strips = drawn;
-        self.statuslines.retain(|window, _| self.layout.holds(*window));
-        self.draw_separators();
     }
 
     /// Draws the footer row: the command line on the left, `'showcmd'` on the right.
@@ -1241,7 +1513,7 @@ impl Editor {
         if !self.ext_windows {
             return;
         }
-        let canvas = self.layout_canvas();
+        let canvas = self.layout_canvas(DEFAULT_CANVAS);
         if canvas.width == 0 || canvas.height == 0 {
             return;
         }
@@ -1354,7 +1626,7 @@ impl Editor {
         if !self.ext_windows {
             return;
         }
-        let canvas = self.layout_canvas();
+        let canvas = self.layout_canvas(DEFAULT_CANVAS);
         if canvas.width == 0 || canvas.height == 0 {
             return;
         }
@@ -1459,9 +1731,13 @@ impl Editor {
         match drag {
             GutterDrag::Press { cell } => {
                 let cell = (cell.x, cell.y);
+                let canvas = self.canvas_id_of(self.current_grid.unwrap_or_default());
+                let area = self.layout_canvas(canvas);
                 self.gutter_drag = self
-                    .layout
-                    .gutters(self.layout_canvas())
+                    .canvases
+                    .get(&canvas)
+                    .map(|state| state.layout.gutters(area))
+                    .unwrap_or_default()
                     .into_iter()
                     .find(|gutter| {
                         gutter.rect.min.x <= cell.0
@@ -1487,7 +1763,8 @@ impl Editor {
                 };
                 let start = i64::try_from(drag.start_size).unwrap_or(i64::MAX);
                 let requested = (start + travel).max(1) as u64;
-                if self.layout.resize_child(&drag.path, drag.index, requested) {
+                let canvas = self.canvas_id_of(self.current_grid.unwrap_or_default());
+                if self.canvas_mut(canvas).layout.resize_child(&drag.path, drag.index, requested) {
                     self.apply_layout();
                 }
             }
@@ -1499,8 +1776,12 @@ impl Editor {
 
     /// Fills the cells kept between side-by-side panes with the vertical separator.
     fn draw_separators(&mut self) {
-        let canvas = self.layout_canvas();
-        let separators = self.layout.separator_rects(canvas);
+        let area = self.layout_canvas(DEFAULT_CANVAS);
+        let separators = self
+            .canvases
+            .get(&DEFAULT_CANVAS)
+            .map(|canvas| canvas.layout.separator_rects(area))
+            .unwrap_or_default();
         let style = self.style_id(self.separator_style);
 
         for (index, rect) in separators.iter().enumerate() {
@@ -1722,7 +2003,9 @@ impl Editor {
     }
 
     fn set_cursor_position(&mut self, grid: u64, grid_left: u64, grid_top: u64) {
-        if self.ext_windows && self.layout.window(grid).is_some() {
+        if self.ext_windows
+            && self.canvases.values().any(|canvas| canvas.layout.window(grid).is_some())
+        {
             self.current_grid = Some(grid);
             self.current_cell = (grid_left, grid_top);
         }
@@ -2421,32 +2704,36 @@ fn grid_line_cells_to_text(cells: &[GridLineCell]) -> String {
 }
 
 pub fn start_editor_handler(
-    route_id: RouteId,
+    session_id: SessionId,
     event_loop_proxy: EventLoopProxy<EventPayload>,
     running_tracker: RunningTracker,
     settings: Arc<Settings>,
     clipboard: ClipboardHandle,
-) -> NeovimHandler {
-    let (redraw_event_sender, mut redraw_event_receiver) = unbounded_channel();
+) -> EditorHandle {
+    let (event_sender, mut event_receiver) = unbounded_channel();
+    let commands = EditorCommands(event_sender.clone());
     let (ui_command_sender, ui_command_receiver) = unbounded_channel();
     let handler = NeovimHandler::new(
-        redraw_event_sender,
+        event_sender,
         ui_command_sender,
         ui_command_receiver,
         event_loop_proxy.clone(),
         running_tracker,
-        route_id,
+        session_id,
         settings.clone(),
         clipboard,
     );
     thread::spawn(move || {
-        let mut editor = Editor::new(route_id, event_loop_proxy.clone(), settings.clone());
+        let mut editor = Editor::new(session_id, event_loop_proxy.clone(), settings.clone());
 
-        while let Some(editor_command) = redraw_event_receiver.blocking_recv() {
-            editor.handle_redraw_event(editor_command);
+        while let Some(event) = event_receiver.blocking_recv() {
+            match event {
+                EditorEvent::Redraw(event) => editor.handle_redraw_event(event),
+                EditorEvent::Command(command) => editor.handle_command(command),
+            }
         }
     });
-    handler
+    EditorHandle { handler, commands }
 }
 
 /// Based on formula in https://graphicdesign.stackexchange.com/questions/62368/automatically-select-a-foreground-color-based-on-a-background-color

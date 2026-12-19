@@ -24,7 +24,6 @@ use std::time::Duration;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
-pub use command::OpenArgs;
 pub use command::OpenMode;
 pub use command::create_blocking_nvim_command;
 #[cfg(test)]
@@ -70,12 +69,13 @@ use winit::event_loop::EventLoopProxy;
 
 use crate::clipboard::ClipboardHandle;
 use crate::cmd_line::CmdLineSettings;
+use crate::editor::EditorHandle;
 use crate::editor::start_editor_handler;
 use crate::running_tracker::RunningTracker;
 use crate::settings::*;
 use crate::units::GridSize;
 use crate::window::EventPayload;
-use crate::window::RouteId;
+use crate::window::SessionId;
 use crate::window::UserEvent;
 use crate::window::WindowSettings;
 
@@ -113,7 +113,7 @@ async fn nvim_exec_output(
 
 /// Tokio runtime for neovim RPC loops and sessions for each route. The window
 /// wrapper owns this runtime. Each launch or transition starts `run`, which
-/// reports the session exit by `RouteId` to the window event loop.
+/// reports the session exit by `SessionId` to the window event loop.
 pub struct NeovimRuntime {
     pub runtime: Option<Runtime>,
     clipboard: ClipboardHandle,
@@ -217,7 +217,7 @@ pub async fn show_startup_message(
 
 #[allow(clippy::too_many_arguments)]
 async fn create_neovim_session(
-    route_id: RouteId,
+    session_id: SessionId,
     handler: NeovimHandler,
     grid_size: Option<GridSize<u32>>,
     settings: Arc<Settings>,
@@ -282,7 +282,7 @@ async fn create_neovim_session(
     let can_support_ime_api = api_information.version.has_version(0, 12, 0, Some(1724));
 
     start_ui_command_handler(
-        route_id,
+        session_id,
         handler.clone(),
         session.neovim.clone(),
         settings.clone(),
@@ -375,7 +375,7 @@ async fn create_neovim_session(
 /// task waiting for the old child while the runtime lives. If the child exits
 /// first, allow RPC IO 500 ms to finish before reporting exit even if that
 /// stream remains open.
-async fn run(route_id: RouteId, session: NeovimSession, proxy: EventLoopProxy<EventPayload>) {
+async fn run(session_id: SessionId, session: NeovimSession, proxy: EventLoopProxy<EventPayload>) {
     let mut session = session;
 
     if let Some(mut process_task) = session.supervise_process() {
@@ -397,7 +397,7 @@ async fn run(route_id: RouteId, session: NeovimSession, proxy: EventLoopProxy<Ev
         session.io_handle.await.ok();
     }
 
-    proxy.send_event(EventPayload::for_route(UserEvent::NeovimExited, route_id)).ok();
+    proxy.send_event(EventPayload::for_route(UserEvent::NeovimExited, session_id)).ok();
 }
 
 pub async fn set_background_if_allowed(background: &str, neovim: &Neovim<NeovimWriter>) {
@@ -467,7 +467,7 @@ impl NeovimRuntime {
     #[allow(clippy::too_many_arguments)]
     pub fn launch(
         &mut self,
-        route_id: RouteId,
+        session_id: SessionId,
         event_loop_proxy: EventLoopProxy<EventPayload>,
         grid_size: Option<GridSize<u32>>,
         running_tracker: RunningTracker,
@@ -475,10 +475,10 @@ impl NeovimRuntime {
         config: &Config,
         cwd: Option<&Path>,
         mode: OpenMode,
-    ) -> Result<NeovimHandler> {
+    ) -> Result<EditorHandle> {
         let mut colorscheme_stream = self.colorscheme_stream();
         let editor_handler = start_editor_handler(
-            route_id,
+            session_id,
             event_loop_proxy.clone(),
             running_tracker,
             settings.clone(),
@@ -493,8 +493,8 @@ impl NeovimRuntime {
         settings.set(&font_config_state);
 
         let session = match self.runtime().block_on(create_neovim_session(
-            route_id,
-            editor_handler.clone(),
+            session_id,
+            editor_handler.handler.clone(),
             grid_size,
             settings,
             &initial_background,
@@ -514,10 +514,10 @@ impl NeovimRuntime {
         self.runtime().spawn(update_colorscheme(
             colorscheme_stream,
             self.background_preference.clone(),
-            editor_handler.clone(),
+            editor_handler.handler.clone(),
         ));
 
-        self.runtime().spawn(run(route_id, session, event_loop_proxy));
+        self.runtime().spawn(run(session_id, session, event_loop_proxy));
 
         Ok(editor_handler)
     }
@@ -534,7 +534,7 @@ impl NeovimRuntime {
     #[allow(clippy::too_many_arguments)]
     pub fn replace_session(
         &mut self,
-        route_id: RouteId,
+        session_id: SessionId,
         event_loop_proxy: EventLoopProxy<EventPayload>,
         handler: NeovimHandler,
         grid_size: GridSize<u32>,
@@ -544,7 +544,7 @@ impl NeovimRuntime {
     ) -> Result<()> {
         let background = self.current_background();
         let session = self.runtime().block_on(create_neovim_session(
-            route_id,
+            session_id,
             handler,
             Some(grid_size),
             settings,
@@ -554,7 +554,7 @@ impl NeovimRuntime {
             OpenMode::None,
         ))?;
 
-        self.runtime().spawn(run(route_id, session, event_loop_proxy));
+        self.runtime().spawn(run(session_id, session, event_loop_proxy));
 
         Ok(())
     }

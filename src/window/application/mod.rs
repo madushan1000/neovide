@@ -1,5 +1,5 @@
-//! Runs the winit event loop and presents failures for individual routes. The
-//! bridge sends session events by `RouteId`. The application gives them to
+//! Runs the winit event loop and presents failures for individual views. The
+//! bridge sends session events by `SessionId`. The application gives them to
 //! `WinitWindowWrapper` and owns the error window shown if attachment fails.
 
 use std::sync::Arc;
@@ -20,7 +20,7 @@ use winit::window::WindowId;
 
 use super::EventPayload;
 use super::EventTarget;
-use super::RouteId;
+use super::SessionId;
 use super::WindowSettings;
 use super::WindowSize;
 use super::WinitWindowWrapper;
@@ -217,7 +217,7 @@ impl Application {
     fn focused_state_for_window(&self, window_id: WindowId) -> FocusedState {
         if self
             .window_wrapper
-            .routes
+            .views
             .get(&window_id)
             .map(|route| route.window.winit_window.has_focus())
             .unwrap_or(false)
@@ -228,16 +228,15 @@ impl Application {
         }
     }
 
-    fn route_id_for_target(&self, target: EventTarget) -> Option<RouteId> {
+    fn route_id_for_target(&self, target: EventTarget) -> Option<SessionId> {
         match target {
-            EventTarget::Route(route_id) => Some(route_id),
-            EventTarget::Window(window_id) => self.window_wrapper.route_id_for_window(window_id),
+            EventTarget::View(session_id) => Some(session_id),
             _ => None,
         }
     }
 
     fn sync_render_states(&mut self) {
-        let window_ids: Vec<WindowId> = self.window_wrapper.routes.keys().copied().collect();
+        let window_ids: Vec<WindowId> = self.window_wrapper.views.keys().copied().collect();
         self.render_states.retain(|id, _| window_ids.contains(id));
         for window_id in window_ids {
             if self.render_states.contains_key(&window_id) {
@@ -254,7 +253,7 @@ impl Application {
             return;
         }
 
-        if !self.window_wrapper.routes.contains_key(&window_id) {
+        if !self.window_wrapper.views.contains_key(&window_id) {
             return;
         }
 
@@ -366,7 +365,7 @@ impl Application {
         #[cfg(feature = "profiling")]
         self.aggregate_should_render().plot_tracy();
         if self.create_window_allowed && self.window_wrapper.has_pending_window_creation() {
-            self.window_wrapper.try_create_window(event_loop, &self.proxy, None, None);
+            self.window_wrapper.try_create_window(event_loop, &self.proxy);
         }
         event_loop.set_control_flow(self.next_control_flow());
     }
@@ -443,7 +442,7 @@ impl Application {
     }
 
     fn animate(&mut self, window_id: WindowId) {
-        if self.window_wrapper.routes.is_empty() {
+        if self.window_wrapper.views.is_empty() {
             return;
         }
 
@@ -537,7 +536,7 @@ impl Application {
         // There's really no point in trying to render if the frame is skipped
         // (most likely due to the compositor being busy). The animated frame will
         // be rendered at an appropriate time anyway.
-        if skipped_frame || self.window_wrapper.routes.is_empty() {
+        if skipped_frame || self.window_wrapper.views.is_empty() {
             return;
         }
 
@@ -560,7 +559,7 @@ impl Application {
     fn prepare_and_animate(&mut self) {
         self.sync_render_states();
         // We will also animate, but not render when frames are skipped or a bit late, to reduce visual artifacts
-        let window_ids: Vec<WindowId> = self.window_wrapper.routes.keys().copied().collect();
+        let window_ids: Vec<WindowId> = self.window_wrapper.views.keys().copied().collect();
         let now = Instant::now();
 
         for window_id in window_ids {
@@ -610,7 +609,7 @@ impl Application {
                     .unwrap_or(false);
 
                 if should_cleanup_cache
-                    && let Some(route) = self.window_wrapper.routes.get(&window_id)
+                    && let Some(route) = self.window_wrapper.views.get(&window_id)
                 {
                     route.window.renderer.borrow_mut().grid_renderer.shaper.cleanup_font_cache();
                 }
@@ -696,7 +695,7 @@ impl ApplicationHandler<EventPayload> for Application {
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    if let Some(route) = self.window_wrapper.routes.get(&window_id)
+                    if let Some(route) = self.window_wrapper.views.get(&window_id)
                         && let Some(macos_feature) = route.window.macos_feature.as_ref()
                     {
                         macos_feature.borrow_mut().ensure_app_initialized();
@@ -722,17 +721,17 @@ impl ApplicationHandler<EventPayload> for Application {
                 self.handle_open_files(event_loop, open_files);
             }
             UserEvent::NeovimExited => {
-                let route_id = self.route_id_for_target(target);
-                let Some(route_id) = route_id else {
+                let session_id = self.route_id_for_target(target);
+                let Some(session_id) = session_id else {
                     log::warn!("NeovimExited event missing window/route target");
                     return;
                 };
-                let window_id = self.window_wrapper.window_id_for_route(route_id);
-                let remaining_before = self.window_wrapper.routes.len();
+                let window_id = self.window_wrapper.view_for_session(session_id);
+                let remaining_before = self.window_wrapper.views.len();
                 if remaining_before <= 1 && window_id.is_some() {
                     save_window_size(&self.window_wrapper, &self.settings);
                 }
-                let failure = self.window_wrapper.handle_neovim_exit_route(route_id, &self.proxy);
+                let failure = self.window_wrapper.handle_neovim_exit_route(session_id, &self.proxy);
                 if let Some(failure) = failure {
                     let message = transition_failure_message(&failure);
                     log::error!("{message}");
@@ -744,11 +743,13 @@ impl ApplicationHandler<EventPayload> for Application {
                 self.exit_if_no_windows_remain(event_loop);
             }
             UserEvent::RedrawRequested => match target {
-                EventTarget::Window(window_id) => {
-                    self.redraw_requested(window_id);
+                EventTarget::View(session_id) => {
+                    if let Some(window_id) = self.window_wrapper.view_for_session(session_id) {
+                        self.redraw_requested(window_id);
+                    }
                 }
-                EventTarget::Route(route_id) => {
-                    if let Some(window_id) = self.window_wrapper.window_id_for_route(route_id) {
+                EventTarget::Canvas(canvas) => {
+                    if let Some(window_id) = self.window_wrapper.window_for_canvas(canvas) {
                         self.redraw_requested(window_id);
                     }
                 }
@@ -759,15 +760,25 @@ impl ApplicationHandler<EventPayload> for Application {
                 }
                 EventTarget::All => {
                     let window_ids: Vec<WindowId> =
-                        self.window_wrapper.routes.keys().copied().collect();
+                        self.window_wrapper.views.keys().copied().collect();
                     for window_id in window_ids {
                         self.redraw_requested(window_id);
                     }
                 }
             },
             UserEvent::DrawCommandBatch(batch) => {
-                match target {
-                    EventTarget::Window(window_id) => {
+                // A batch names the canvas it draws, or the connection or window it belongs
+                // to; what it is handed to is the window showing it, if there is one yet.
+                let window_id = match target {
+                    EventTarget::View(session_id) => {
+                        self.window_wrapper.view_for_session(session_id)
+                    }
+                    EventTarget::Canvas(canvas) => self.window_wrapper.window_for_canvas(canvas),
+                    _ => None,
+                };
+
+                match window_id {
+                    Some(window_id) => {
                         self.ensure_render_state(window_id);
                         let pending_render = self
                             .render_states
@@ -786,30 +797,25 @@ impl ApplicationHandler<EventPayload> for Application {
                             self.mark_should_render_for_window(window_id);
                         }
                     }
-                    EventTarget::Route(route_id) => {
-                        if let Some(window_id) = self.window_wrapper.window_id_for_route(route_id) {
-                            self.ensure_render_state(window_id);
-                            let pending_render = self
-                                .render_states
-                                .get(&window_id)
-                                .map(|state| state.pending_render)
-                                .unwrap_or(false);
-                            if pending_render {
-                                if let Some(state) = self.render_states.get_mut(&window_id) {
-                                    state.pending_draw_commands.push(batch);
-                                }
-                            } else {
-                                self.window_wrapper.handle_draw_commands(window_id, batch);
-                                self.mark_should_render_for_window(window_id);
-                            }
-                        } else {
-                            self.window_wrapper.handle_draw_commands_for_route(route_id, batch);
+                    // No window shows it yet: the route's renderer holds the batch until one
+                    // does, and asks for the window to be created.
+                    None => match target {
+                        EventTarget::View(session_id) => {
+                            self.window_wrapper.handle_draw_commands_for_session(session_id, batch);
                         }
-                    }
-                    _ => {
-                        log::warn!("DrawCommandBatch event missing window/route target");
-                    }
+                        EventTarget::Canvas(canvas) => {
+                            self.window_wrapper.handle_draw_commands_for_canvas(canvas, batch);
+                        }
+                        _ => {
+                            log::warn!("DrawCommandBatch event missing window/route/canvas target");
+                        }
+                    },
                 }
+            }
+            UserEvent::PopoutWindow => {
+                self.window_wrapper.popout_current_window(event_loop, &self.proxy);
+                self.sync_render_states();
+                self.mark_should_render_all();
             }
             #[cfg(target_os = "macos")]
             UserEvent::CreateWindow => {
@@ -841,24 +847,28 @@ impl ApplicationHandler<EventPayload> for Application {
                 self.show_neovim_error(event_loop, message);
             }
             UserEvent::NeovimTransition { request_id, transition } => {
-                let route_id = self.route_id_for_target(target);
-                let Some(route_id) = route_id else {
+                let session_id = self.route_id_for_target(target);
+                let Some(session_id) = session_id else {
                     log::warn!("NeovimTransition event missing window/route target");
                     return;
                 };
-                self.window_wrapper.queue_session_transition(route_id, request_id, transition);
+                self.window_wrapper.queue_session_transition(session_id, request_id, transition);
             }
             UserEvent::NeovimRestartAborted { request_id } => {
-                if let Some(route_id) = self.route_id_for_target(target) {
-                    self.window_wrapper.cancel_aborted_restart(route_id, request_id);
+                if let Some(session_id) = self.route_id_for_target(target) {
+                    self.window_wrapper.cancel_aborted_restart(session_id, request_id);
                 }
             }
             payload => {
                 self.window_wrapper.handle_user_event(EventPayload { payload, target });
                 match target {
-                    EventTarget::Window(window_id) => self.mark_should_render_for_window(window_id),
-                    EventTarget::Route(route_id) => {
-                        if let Some(window_id) = self.window_wrapper.window_id_for_route(route_id) {
+                    EventTarget::View(session_id) => {
+                        if let Some(window_id) = self.window_wrapper.view_for_session(session_id) {
+                            self.mark_should_render_for_window(window_id);
+                        }
+                    }
+                    EventTarget::Canvas(canvas) => {
+                        if let Some(window_id) = self.window_wrapper.window_for_canvas(canvas) {
                             self.mark_should_render_for_window(window_id);
                         }
                     }

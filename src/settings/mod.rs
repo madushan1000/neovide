@@ -27,7 +27,7 @@ use winit::event_loop::EventLoopProxy;
 
 use crate::bridge::NeovimWriter;
 use crate::window::EventPayload;
-use crate::window::RouteId;
+use crate::window::SessionId;
 
 pub mod config;
 pub use config::AppHotReloadConfigs;
@@ -162,7 +162,7 @@ impl Settings {
         &self,
         arguments: Vec<Value>,
         event_loop_proxy: &EventLoopProxy<EventPayload>,
-        route_id: RouteId,
+        session_id: SessionId,
     ) {
         let mut arguments = arguments.into_iter();
         let (Some(name), Some(value)) = (arguments.next(), arguments.next()) else {
@@ -189,14 +189,14 @@ impl Settings {
         };
 
         let event = update_handler(self, value);
-        let _ = event_loop_proxy.send_event(EventPayload::for_route(event.into(), route_id));
+        let _ = event_loop_proxy.send_event(EventPayload::for_route(event.into(), session_id));
     }
 
     pub fn handle_option_changed_notification(
         &self,
         arguments: Vec<Value>,
         event_loop_proxy: &EventLoopProxy<EventPayload>,
-        route_id: RouteId,
+        session_id: SessionId,
     ) {
         let mut arguments = arguments.into_iter();
         let (Some(name), Some(value)) = (arguments.next(), arguments.next()) else {
@@ -224,7 +224,7 @@ impl Settings {
 
         let event = update_handler(self, value);
 
-        let _ = event_loop_proxy.send_event(EventPayload::for_route(event.into(), route_id));
+        let _ = event_loop_proxy.send_event(EventPayload::for_route(event.into(), session_id));
     }
 
     pub fn register<T: SettingGroup>(&self) { T::register(self); }

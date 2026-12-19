@@ -36,6 +36,7 @@ use crate::bridge::events::parse_redraw_event;
 use crate::bridge::parse_progress_bar_event;
 use crate::bridge::send_ui;
 use crate::clipboard::ClipboardHandle;
+use crate::editor::EditorEvent;
 use crate::errors::ResultPanicExplanation;
 use crate::running_tracker::RunningTracker;
 use crate::settings::FontConfigState;
@@ -43,7 +44,7 @@ use crate::settings::Settings;
 use crate::window::EventPayload;
 #[cfg(target_os = "macos")]
 use crate::window::ForceClickKind;
-use crate::window::RouteId;
+use crate::window::SessionId;
 use crate::window::UserEvent;
 use crate::window::WindowCommand;
 
@@ -138,13 +139,13 @@ struct NeovimState {
 pub struct NeovimHandler {
     // The EventLoopProxy is not sync on all platforms, so wrap it in a mutex
     proxy: Arc<Mutex<EventLoopProxy<EventPayload>>>,
-    redraw_event_sender: LoggingSender<RedrawEvent>,
+    redraw_event_sender: LoggingSender<EditorEvent>,
     ui_command_sender: LoggingSender<UiCommand>,
     ui_command_receiver: LoggingReceiver<UiCommand>,
     current_neovim: Arc<RwLock<NeovimState>>,
     ui_command_started: Arc<AtomicBool>,
     running_tracker: RunningTracker,
-    route_id: RouteId,
+    session_id: SessionId,
     #[allow(dead_code)]
     settings: Arc<Settings>,
     clipboard: ClipboardHandle,
@@ -159,12 +160,12 @@ impl std::fmt::Debug for NeovimHandler {
 impl NeovimHandler {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        redraw_event_sender: UnboundedSender<RedrawEvent>,
+        redraw_event_sender: UnboundedSender<EditorEvent>,
         ui_command_sender: UnboundedSender<UiCommand>,
         ui_command_receiver: UnboundedReceiver<UiCommand>,
         proxy: EventLoopProxy<EventPayload>,
         running_tracker: RunningTracker,
-        route_id: RouteId,
+        session_id: SessionId,
         settings: Arc<Settings>,
         clipboard: ClipboardHandle,
     ) -> Self {
@@ -176,14 +177,14 @@ impl NeovimHandler {
             current_neovim: Arc::new(RwLock::new(NeovimState::default())),
             ui_command_started: Arc::new(AtomicBool::new(false)),
             running_tracker,
-            route_id,
+            session_id,
             settings,
             clipboard,
         }
     }
 
     fn send_window_command(&self, command: WindowCommand) {
-        let payload = EventPayload::for_route(UserEvent::WindowCommand(command), self.route_id);
+        let payload = EventPayload::for_route(UserEvent::WindowCommand(command), self.session_id);
         let _ = self.proxy.lock().unwrap().send_event(payload);
     }
 
@@ -194,7 +195,7 @@ impl NeovimHandler {
         let request_id = NEXT_TRANSITION_ID.fetch_add(1, Ordering::Relaxed);
         let payload = EventPayload::for_route(
             UserEvent::NeovimTransition { request_id, transition },
-            self.route_id,
+            self.session_id,
         );
         let _ = self.proxy.lock().unwrap().send_event(payload);
         request_id
@@ -209,7 +210,7 @@ impl NeovimHandler {
     /// observed.
     fn watch_restart_abort(&self, nvim: Neovim<NeovimWriter>, request_id: u64) {
         let proxy = self.proxy.clone();
-        let route_id = self.route_id;
+        let session_id = self.session_id;
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -217,7 +218,7 @@ impl NeovimHandler {
                     Ok(value) if restart_was_aborted(&value) => {
                         let event = EventPayload::for_route(
                             UserEvent::NeovimRestartAborted { request_id },
-                            route_id,
+                            session_id,
                         );
                         let _ = proxy.lock().unwrap().send_event(event);
                         break;
@@ -276,7 +277,7 @@ impl NeovimHandler {
     }
 
     pub fn send_redraw_event(&self, event: RedrawEvent) {
-        let _ = self.redraw_event_sender.send(event);
+        let _ = self.redraw_event_sender.send(EditorEvent::Redraw(event));
     }
 }
 
@@ -338,7 +339,9 @@ impl Handler for NeovimHandler {
                                 });
                             }
                             _ => {
-                                let _ = self.redraw_event_sender.send(parsed_event);
+                                let _ = self
+                                    .redraw_event_sender
+                                    .send(EditorEvent::Redraw(parsed_event));
                             }
                         }
                     }
@@ -348,14 +351,14 @@ impl Handler for NeovimHandler {
                 self.settings.handle_setting_changed_notification(
                     arguments,
                     &self.proxy.lock().unwrap(),
-                    self.route_id,
+                    self.session_id,
                 );
             }
             "option_changed" => {
                 self.settings.handle_option_changed_notification(
                     arguments,
                     &self.proxy.lock().unwrap(),
-                    self.route_id,
+                    self.session_id,
                 );
             }
             #[cfg(windows)]
@@ -403,13 +406,22 @@ impl Handler for NeovimHandler {
                 }
                 None => warn!("neovide.force_click called with invalid arguments: {arguments:?}"),
             },
+            "neovide.popout" => {
+                let _ = self
+                    .proxy
+                    .lock()
+                    .unwrap()
+                    .send_event(EventPayload::all(crate::window::UserEvent::PopoutWindow));
+            }
             "neovide.exec_detach_handler" => {
                 send_ui(ParallelCommand::Quit, self);
             }
             "neovide.set_redraw" => {
                 if let Some(value) = arguments.first() {
                     let value = value.as_bool().unwrap_or(true);
-                    let _ = self.redraw_event_sender.send(RedrawEvent::NeovideSetRedraw(value));
+                    let _ = self
+                        .redraw_event_sender
+                        .send(EditorEvent::Redraw(RedrawEvent::NeovideSetRedraw(value)));
                 }
             }
             "neovide.intro_banner_allowed" => {
@@ -418,7 +430,7 @@ impl Handler for NeovimHandler {
                 {
                     let _ = self
                         .redraw_event_sender
-                        .send(RedrawEvent::NeovideIntroBannerAllowed(allowed));
+                        .send(EditorEvent::Redraw(RedrawEvent::NeovideIntroBannerAllowed(allowed)));
                 }
             }
             "neovide.progress_bar" => {
@@ -428,7 +440,7 @@ impl Handler for NeovimHandler {
                             .proxy
                             .lock()
                             .unwrap()
-                            .send_event(EventPayload::for_route(event, self.route_id));
+                            .send_event(EventPayload::for_route(event, self.session_id));
                     })
                     .unwrap_or_else(|| {
                         log::info!(

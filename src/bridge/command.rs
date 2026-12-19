@@ -13,30 +13,14 @@ use crate::utils::handle_wslpaths;
 #[cfg(target_os = "macos")]
 const FORKED_FROM_TTY_ENV_VAR: &str = "NEOVIDE_FORKED_FROM_TTY";
 
-/// For route-local startup targets for an embedded nvim instance.
-///
-/// we keep these separate from process-global cmd line settings because a reused
-/// neovide process can open additional windows with their own launch context.
-/// that context needs to be part of the actual nvim argv so e.g :restart replays
-/// the same buffers/tabs, instead of only preserving the initial empty startup.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OpenArgs {
-    pub files_to_open: Vec<String>,
-    pub tabs: bool,
-    pub neovim_bin: Option<String>,
-    pub neovim_args: Option<Vec<String>>,
-}
-
 /// Mode is how neovide should populate argv when launching an embedded nvim instance.
 ///
 /// Startup uses the original process command line targets,
-/// Args uses route-local targets such as macOS handoff new windows,
 /// None launches a blank embedded instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpenMode {
     None,
     Startup,
-    Args(OpenArgs),
 }
 
 #[derive(Debug, Clone)]
@@ -104,22 +88,8 @@ fn build_nvim_command_parts(
     embed: bool,
     mode: OpenMode,
 ) -> (String, Vec<String>) {
-    // For OpenMode::Args (handoff/new-window routes), use the route's own
-    // bin/args. None means "not specified" = default nvim, NOT the global
-    // CmdLineSettings value (which belongs to the original invocation).
-    // For Startup/None modes, use global CmdLineSettings as before.
-    let (bin, mut args) = match &mode {
-        OpenMode::Args(open_args) => {
-            let bin = open_args.neovim_bin.clone().unwrap_or_else(|| "nvim".to_owned());
-            let args = open_args.neovim_args.clone().unwrap_or_default();
-            (bin, args)
-        }
-        _ => {
-            let bin = cmdline_settings.neovim_bin.clone().unwrap_or_else(|| "nvim".to_owned());
-            let args = cmdline_settings.neovim_args.clone();
-            (bin, args)
-        }
-    };
+    let bin = cmdline_settings.neovim_bin.clone().unwrap_or_else(|| "nvim".to_owned());
+    let mut args = cmdline_settings.neovim_args.clone();
 
     if embed {
         append_embed_arg(&mut args);
@@ -134,7 +104,6 @@ fn build_open_args(cmdline_settings: &CmdLineSettings, open_mode: OpenMode) -> V
     let (files_to_open, tabs) = match open_mode {
         OpenMode::None => return Vec::new(),
         OpenMode::Startup => (cmdline_settings.files_to_open.clone(), cmdline_settings.tabs),
-        OpenMode::Args(args) => (args.files_to_open, args.tabs),
     };
 
     tabs.then(|| "-p".to_string())
@@ -319,58 +288,6 @@ mod tests {
 
         let (_, args) = build_nvim_command_parts(&cmdline_settings, true, OpenMode::None);
 
-        assert_eq!(args, vec!["--embed"]);
-    }
-
-    #[test]
-    fn build_nvim_command_parts_uses_route_auto_open_args() {
-        let cmdline_settings =
-            parse_cmdline_settings(&["neovide", "./foo.txt", "./bar.md", "--grid=420x240"]);
-        let open_args = OpenArgs {
-            files_to_open: vec!["/tmp/project".to_string()],
-            tabs: false,
-            neovim_bin: None,
-            neovim_args: None,
-        };
-
-        let (bin, args) =
-            build_nvim_command_parts(&cmdline_settings, true, OpenMode::Args(open_args));
-
-        // Route args mode does NOT inherit global cmdline settings
-        assert_eq!(bin, "nvim");
-        assert_eq!(args, vec!["--embed", "/tmp/project"]);
-    }
-
-    #[test]
-    fn build_nvim_command_parts_uses_route_neovim_bin_override() {
-        let cmdline_settings = parse_cmdline_settings(&["neovide", "--neovim-bin", "nvim-0.9"]);
-        let open_args = OpenArgs {
-            files_to_open: vec![],
-            tabs: false,
-            neovim_bin: Some("nvim-0.10".to_string()),
-            neovim_args: Some(vec!["--clean".to_string()]),
-        };
-
-        let (bin, args) =
-            build_nvim_command_parts(&cmdline_settings, true, OpenMode::Args(open_args));
-
-        // Uses the route's override, not the global --neovim-bin=nvim-0.9
-        assert_eq!(bin, "nvim-0.10");
-        assert_eq!(args, vec!["--clean", "--embed"]);
-    }
-
-    #[test]
-    fn build_nvim_command_parts_route_none_does_not_inherit_global() {
-        let cmdline_settings =
-            parse_cmdline_settings(&["neovide", "--neovim-bin", "nvim-0.9", "--", "--clean"]);
-        let open_args =
-            OpenArgs { files_to_open: vec![], tabs: false, neovim_bin: None, neovim_args: None };
-
-        let (bin, args) =
-            build_nvim_command_parts(&cmdline_settings, true, OpenMode::Args(open_args));
-
-        // None means default nvim, NOT the global nvim-0.9
-        assert_eq!(bin, "nvim");
         assert_eq!(args, vec!["--embed"]);
     }
 

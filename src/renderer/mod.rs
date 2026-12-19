@@ -846,6 +846,11 @@ pub fn build_window_config(
 
 pub trait SkiaRenderer {
     fn window(&self) -> Rc<Window>;
+    /// Makes this window's GPU context the one the OpenGL calls go to.
+    ///
+    /// Every window has its own context, and which one is current is global state. With
+    /// more than one window, a frame has to bind its own before drawing into it.
+    fn make_current(&self) {}
     fn flush(&mut self) -> Result<(), FlushError>;
     fn swap_buffers(&mut self);
     fn canvas(&mut self) -> &Canvas;

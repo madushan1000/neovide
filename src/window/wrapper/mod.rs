@@ -1,12 +1,11 @@
 //! Owns the window state for each neovim route on the winit thread. A route can
 //! receive redraws before it has a window. This wrapper keeps its renderer and
-//! handler in a `RouteCore`, then moves them into a window route. Session
+//! handler in a `Session`, then moves them into a window route. Session
 //! switches can occur in either phase.
 
 use std::cell::RefCell;
 use std::fmt;
 use std::mem::take;
-use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -17,6 +16,7 @@ use log::trace;
 use raw_window_handle::HasWindowHandle;
 use raw_window_handle::RawWindowHandle;
 use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
 use winit::dpi;
 use winit::dpi::PhysicalSize;
 use winit::event::Ime;
@@ -37,7 +37,7 @@ use super::MessageSelectionEvent;
 use super::MouseManager;
 use super::OverlayEvent;
 use super::ProgressBarUpdate;
-use super::RouteId;
+use super::SessionId;
 use super::UserEvent;
 use super::WindowCommand;
 use super::WindowSettings;
@@ -46,7 +46,6 @@ use super::WindowSize;
 use crate::CmdLineSettings;
 use crate::bridge::NeovimHandler;
 use crate::bridge::NeovimRuntime;
-use crate::bridge::OpenArgs;
 use crate::bridge::OpenMode;
 use crate::bridge::ParallelCommand;
 use crate::bridge::SerialCommand;
@@ -60,6 +59,8 @@ use crate::bridge::unregister_route_handler;
 use crate::clipboard::ClipboardHandle;
 use crate::cmd_line::GeometryArgs;
 use crate::cmd_line::MouseCursorIcon;
+use crate::editor::EditorCommand;
+use crate::editor::EditorCommands;
 use crate::profiling::tracy_frame;
 use crate::profiling::tracy_gpu_collect;
 use crate::profiling::tracy_gpu_zone;
@@ -125,6 +126,13 @@ fn flush_startup_messages_if_ready(result: &mut DrawCommandResult, neovim_handle
     }
 }
 
+/// Asks Neovim for a full redraw, which repopulates the renderer of every view. A
+/// renderer only holds what it has been drawn into, so a canvas that just appeared,
+/// or one that just gained the windows of a merged canvas, is empty until this runs.
+fn redraw_everything(neovim_handler: &NeovimHandler) {
+    send_ui(ParallelCommand::RedrawAll, neovim_handler);
+}
+
 fn round_or_op<Op: FnOnce(f32) -> f32>(v: f32, op: Op) -> f32 {
     let rounded = v.round();
     if v.abs_diff_eq(&rounded, GRID_TOLERANCE) { rounded } else { op(v) }
@@ -168,7 +176,13 @@ pub struct ShortcutHandling {
     keyboard_consumed: bool,
 }
 
-pub struct RouteWindow {
+/// The parts of a view that belong to its OS window.
+///
+/// A view is one window showing one canvas of a session. The surface, the mouse manager and
+/// the renderer are the window's: a second window of the same session draws another part of
+/// the layout, into its own surface and its own grid store, and is fed the draw batches of
+/// its canvas only.
+pub struct ViewWindow {
     pub skia_renderer: Rc<RefCell<Box<dyn SkiaRenderer>>>,
     pub winit_window: Rc<Window>,
     pub neovim_handler: NeovimHandler,
@@ -183,9 +197,9 @@ pub struct RouteWindow {
     pub last_synced_grid_size: Option<GridSize<u32>>,
 }
 
-impl fmt::Debug for RouteWindow {
+impl fmt::Debug for ViewWindow {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_struct("RouteWindow")
+        f.debug_struct("ViewWindow")
             .field("skia_renderer", &"...")
             .field("winit_window", &self.winit_window)
             .field("neovim_handler", &self.neovim_handler)
@@ -193,23 +207,35 @@ impl fmt::Debug for RouteWindow {
     }
 }
 
-pub struct Route {
-    pub route_id: RouteId,
-    pub window: RouteWindow,
+/// One OS window showing one canvas of a session.
+///
+/// A session describes one Neovim; a view is where part of that session's layout is drawn.
+/// Neither owns the other: the session outlives its views (it is what Neovim is attached
+/// to), and a view can be closed, reopened or moved to another canvas without the
+/// connection noticing. Today a session has exactly one view, on canvas 0.
+pub struct View {
+    /// The session this window shows part of.
+    pub session_id: SessionId,
+    /// The canvas of the session this window shows.
+    ///
+    /// The id is what lets a second window of the same session show another part of the
+    /// layout; every grid belongs to exactly one canvas.
+    pub canvas: u64,
+    pub window: ViewWindow,
     cwd: Option<PathBuf>,
     pub pending_initial_window_size: Option<WindowSize>,
-    state: RouteState,
+    state: ViewState,
     #[cfg(target_os = "macos")]
     launch_config: platform::RouteLaunchConfig,
 }
 
-impl fmt::Debug for Route {
+impl fmt::Debug for View {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.debug_struct("Route").field("window", &self.window).field("state", &"...").finish()
+        f.debug_struct("View").field("window", &self.window).field("state", &"...").finish()
     }
 }
 
-struct RouteState {
+struct ViewState {
     font_changed_last_frame: bool,
     saved_inner_size: dpi::PhysicalSize<u32>,
     saved_grid_size: Option<GridSize<u32>>,
@@ -223,7 +249,7 @@ struct RouteState {
     vsync: Option<VSync>,
 }
 
-impl RouteState {
+impl ViewState {
     fn new() -> Self {
         Self {
             font_changed_last_frame: false,
@@ -241,15 +267,24 @@ impl RouteState {
     }
 }
 
-/// A route waiting for its first winit window. `request_window_creation`
+/// A Neovim connection, and the state that outlives the window showing it.
+///
+/// The editor behind it is where the layout lives; the renderer here is where draw commands
+/// land when no view exists yet, which is the startup path: Neovim attaches, the first batch
+/// asks for a window to be displayed, and the view that follows takes the renderer over.
+/// Closing every view of a session ends it.
+///
+/// `request_window_creation`
 /// inserts this core after UI attachment so initial redraws have a renderer.
 /// A draw batch requesting display records that fact in `should_show_observed`
 /// and schedules window creation while the UI is initializing. Later,
-/// `try_create_window` moves its handler and renderer into a `Route`.
-struct RouteCore {
-    route_id: RouteId,
+/// `try_create_window` moves its handler and renderer into a `View`.
+struct Session {
+    session_id: SessionId,
     renderer: Rc<RefCell<Box<Renderer>>>,
     neovim_handler: NeovimHandler,
+    /// Commands to the editor that owns the layout.
+    commands: EditorCommands,
     cwd: Option<PathBuf>,
     title: String,
     #[cfg(target_os = "macos")]
@@ -271,28 +306,30 @@ struct TransitionRequest {
     grid_size: GridSize<u32>,
 }
 
-/// At most one pending switch per route, including routes without a window. A
+/// At most one pending switch per route, including views without a window. A
 /// newer event replaces the request for that route. A matching aborted restart
 /// is removed. Otherwise the exit handler takes the request once before
 /// deciding whether to keep or remove that route.
 #[derive(Default)]
-struct PendingTransitions(FxHashMap<RouteId, TransitionRequest>);
+struct PendingTransitions(FxHashMap<SessionId, TransitionRequest>);
 
 impl PendingTransitions {
-    fn insert(&mut self, route_id: RouteId, request: TransitionRequest) {
-        self.0.insert(route_id, request);
+    fn insert(&mut self, session_id: SessionId, request: TransitionRequest) {
+        self.0.insert(session_id, request);
     }
 
-    fn cancel_aborted_restart(&mut self, route_id: RouteId, request_id: u64) {
-        if self.0.get(&route_id).is_some_and(|request| {
+    fn cancel_aborted_restart(&mut self, session_id: SessionId, request_id: u64) {
+        if self.0.get(&session_id).is_some_and(|request| {
             request.request_id == request_id
                 && matches!(request.transition, SessionTransition::Restart(_))
         }) {
-            self.0.remove(&route_id);
+            self.0.remove(&session_id);
         }
     }
 
-    fn take(&mut self, route_id: RouteId) -> Option<TransitionRequest> { self.0.remove(&route_id) }
+    fn take(&mut self, session_id: SessionId) -> Option<TransitionRequest> {
+        self.0.remove(&session_id)
+    }
 }
 
 /// Main-thread owner of route cores, windows and pending session switches.
@@ -302,16 +339,25 @@ impl PendingTransitions {
 pub struct WinitWindowWrapper {
     // Don't rearrange this, unless you have a good reason to do so
     // The destruction order has to be correct
-    pub routes: FxHashMap<WindowId, Route>,
-    route_cores: FxHashMap<RouteId, RouteCore>,
+    pub views: FxHashMap<WindowId, View>,
+    /// The connection this client is attached to. One, because a session owns the
+    /// layout and several OS windows are views of it.
+    session: Option<Session>,
     /// The initial route whose draw batch requested display. `try_create_window`
     /// takes the ID. `None` means no initial window is waiting to be created.
-    pending_window_creation_route: Option<RouteId>,
+    pending_window_creation: Option<SessionId>,
     pub runtime: Option<NeovimRuntime>,
     pub runtime_tracker: RunningTracker,
     pending_transition: PendingTransitions,
     keyboard_manager: KeyboardManager,
     ui_state: UIState,
+    /// Views that currently report input focus. Neovim is focused while any of them is,
+    /// so moving between windows of one session is not a focus transition and must not
+    /// reach `nvim_ui_set_focus`.
+    focused_views: FxHashSet<WindowId>,
+    /// Windows that were closed but kept: their GPU context is what makes destroying
+    /// them unsafe while other windows draw, so they are hidden and reused instead.
+    parked_views: Vec<View>,
 
     settings: Arc<Settings>,
     clipboard: ClipboardHandle,
@@ -338,14 +384,16 @@ impl WinitWindowWrapper {
         };
 
         Self {
-            routes: Default::default(),
-            route_cores: FxHashMap::default(),
-            pending_window_creation_route: None,
+            views: Default::default(),
+            session: None,
+            pending_window_creation: None,
             runtime,
             runtime_tracker,
             pending_transition: PendingTransitions::default(),
             keyboard_manager: KeyboardManager::new(settings.clone()),
             ui_state: UIState::Initing,
+            focused_views: Default::default(),
+            parked_views: Vec::new(),
             settings: settings.clone(),
             clipboard: clipboard_handle,
             startup_error,
@@ -360,7 +408,7 @@ impl WinitWindowWrapper {
     }
 
     pub fn request_window_creation(&mut self, proxy: &EventLoopProxy<EventPayload>) {
-        if !self.routes.is_empty() || !self.route_cores.is_empty() {
+        if !self.views.is_empty() || self.session.is_some() {
             return;
         }
 
@@ -385,11 +433,11 @@ impl WinitWindowWrapper {
             self.settings.clone(),
         ))));
 
-        let route_id = RouteId::next();
+        let session_id = SessionId::next();
         let runtime = self.runtime.as_mut().expect("Neovim runtime has not been initialized");
 
-        let neovim_handler = match runtime.launch(
-            route_id,
+        let editor = match runtime.launch(
+            session_id,
             proxy.clone(),
             desired_grid_size,
             self.runtime_tracker.clone(),
@@ -398,7 +446,7 @@ impl WinitWindowWrapper {
             None,
             OpenMode::Startup,
         ) {
-            Ok(handler) => handler,
+            Ok(editor) => editor,
             Err(err) => {
                 let msg = format!("Failed to launch neovim runtime: {err:?}");
                 log::error!("{msg}");
@@ -407,40 +455,36 @@ impl WinitWindowWrapper {
             }
         };
 
-        self.route_cores.insert(
-            route_id,
-            RouteCore {
-                route_id,
-                renderer,
-                neovim_handler,
-                cwd: None,
-                title: String::from("Neovide"),
-                #[cfg(target_os = "macos")]
-                document: platform::DocumentState::default(),
-                mouse_enabled: true,
-                pending_initial_window_size,
-                last_synced_grid_size: None,
-                inferred_theme: None,
-                should_show_observed: false,
-                font_changed_last_frame: false,
-            },
-        );
+        self.session = Some(Session {
+            session_id,
+            renderer,
+            neovim_handler: editor.handler,
+            commands: editor.commands,
+            cwd: None,
+            title: String::from("Neovide"),
+            #[cfg(target_os = "macos")]
+            document: platform::DocumentState::default(),
+            mouse_enabled: true,
+            pending_initial_window_size,
+            last_synced_grid_size: None,
+            inferred_theme: None,
+            should_show_observed: false,
+            font_changed_last_frame: false,
+        });
     }
 
-    pub fn has_pending_window_creation(&self) -> bool {
-        self.pending_window_creation_route.is_some()
-    }
+    pub fn has_pending_window_creation(&self) -> bool { self.pending_window_creation.is_some() }
 
-    pub fn is_empty(&self) -> bool { self.routes.is_empty() && self.route_cores.is_empty() }
+    pub fn is_empty(&self) -> bool { self.views.is_empty() && self.session.is_none() }
 
     pub fn exit(&mut self) {
-        for route in self.routes.values_mut() {
+        for route in self.views.values_mut() {
             route.state.vsync = None;
         }
     }
 
     pub fn set_fullscreen(&mut self, window_id: WindowId, fullscreen: bool) {
-        let Some(route) = self.routes.get(&window_id) else {
+        let Some(route) = self.views.get(&window_id) else {
             return;
         };
         let window = route.window.winit_window.clone();
@@ -461,7 +505,7 @@ impl WinitWindowWrapper {
     }
 
     pub fn set_ime(&mut self, window_id: WindowId, ime_enabled: bool) {
-        let Some(route) = self.routes.get(&window_id) else {
+        let Some(route) = self.views.get(&window_id) else {
             return;
         };
         let window = route.window.winit_window.clone();
@@ -470,10 +514,10 @@ impl WinitWindowWrapper {
 
     pub fn handle_window_command(&mut self, target: EventTarget, command: WindowCommand) {
         tracy_zone!("handle_window_commands", 0);
-        if let EventTarget::Route(route_id) = target
-            && self.window_id_for_route(route_id).is_none()
+        if let EventTarget::View(session_id) = target
+            && self.view_for_session(session_id).is_none()
         {
-            self.handle_route_core_window_command(route_id, command);
+            self.handle_session_window_command(session_id, command);
             return;
         }
 
@@ -486,14 +530,14 @@ impl WinitWindowWrapper {
                 self.handle_title_changed(target_window_id, new_title)
             }
             WindowCommand::SetMouseEnabled(mouse_enabled) => {
-                if let Some(route) = self.routes.get(&target_window_id) {
+                if let Some(route) = self.views.get(&target_window_id) {
                     let mut mouse_manager = route.window.mouse_manager.borrow_mut();
                     mouse_manager.enabled = mouse_enabled;
                 }
             }
             WindowCommand::ListAvailableFonts => self.send_font_names(target_window_id),
             WindowCommand::FocusWindow => {
-                if let Some(route) = &self.routes.get(&target_window_id) {
+                if let Some(route) = &self.views.get(&target_window_id) {
                     let window = &route.window.winit_window;
                     match window.window_handle().map(|handle| handle.as_raw()) {
                         Ok(RawWindowHandle::Wayland(_)) => {
@@ -512,7 +556,7 @@ impl WinitWindowWrapper {
             }
             #[cfg(target_os = "macos")]
             WindowCommand::DocumentStateChanged { path, modified } => {
-                if let Some(route) = self.routes.get_mut(&target_window_id) {
+                if let Some(route) = self.views.get_mut(&target_window_id) {
                     route.window.document = platform::DocumentState { path, modified };
                 }
                 self.apply_document_state(target_window_id);
@@ -540,12 +584,12 @@ impl WinitWindowWrapper {
             }
             WindowCommand::Minimize => {
                 self.minimize_window();
-                if let Some(route) = self.routes.get_mut(&target_window_id) {
+                if let Some(route) = self.views.get_mut(&target_window_id) {
                     route.state.is_minimized = true;
                 }
             }
             WindowCommand::ThemeChanged(new_theme) => {
-                if let Some(route) = self.routes.get_mut(&target_window_id)
+                if let Some(route) = self.views.get_mut(&target_window_id)
                     && route.state.inferred_theme != new_theme
                 {
                     route.state.inferred_theme = new_theme;
@@ -562,31 +606,33 @@ impl WinitWindowWrapper {
         }
     }
 
-    fn handle_route_core_window_command(&mut self, route_id: RouteId, command: WindowCommand) {
-        let Some(route_core) = self.route_cores.get_mut(&route_id) else {
+    fn handle_session_window_command(&mut self, session_id: SessionId, command: WindowCommand) {
+        let Some(session) =
+            self.session.as_mut().filter(|session| session.session_id == session_id)
+        else {
             return;
         };
 
         match command {
             WindowCommand::TitleChanged(new_title) => {
-                route_core.title = new_title;
+                session.title = new_title;
             }
             #[cfg(target_os = "macos")]
             WindowCommand::DocumentStateChanged { path, modified } => {
-                route_core.document = platform::DocumentState { path, modified };
+                session.document = platform::DocumentState { path, modified };
             }
             WindowCommand::SetMouseEnabled(mouse_enabled) => {
-                route_core.mouse_enabled = mouse_enabled;
+                session.mouse_enabled = mouse_enabled;
             }
             WindowCommand::ThemeChanged(new_theme) => {
-                route_core.inferred_theme = new_theme;
+                session.inferred_theme = new_theme;
             }
             WindowCommand::ListAvailableFonts => {
-                let renderer = route_core.renderer.borrow();
+                let renderer = session.renderer.borrow();
                 let font_names = renderer.font_names();
                 send_ui(
                     ParallelCommand::DisplayAvailableFonts(font_names),
-                    &route_core.neovim_handler,
+                    &session.neovim_handler,
                 );
             }
             _ => {}
@@ -604,7 +650,7 @@ impl WinitWindowWrapper {
             WindowSettingsChanged::ObservedColumns(columns) => {
                 log::info!("columns changed");
                 for window_id in window_ids.iter() {
-                    if let Some(route) = self.routes.get_mut(window_id) {
+                    if let Some(route) = self.views.get_mut(window_id) {
                         route.state.requested_columns =
                             columns.and_then(|v| match u32::try_from(v) {
                                 Ok(value) => Some(value),
@@ -619,7 +665,7 @@ impl WinitWindowWrapper {
             WindowSettingsChanged::ObservedLines(lines) => {
                 log::info!("lines changed");
                 for window_id in window_ids.iter() {
-                    if let Some(route) = self.routes.get_mut(window_id) {
+                    if let Some(route) = self.views.get_mut(window_id) {
                         route.state.requested_lines = lines.and_then(|v| match u32::try_from(v) {
                             Ok(value) => Some(value),
                             Err(_) => {
@@ -642,7 +688,7 @@ impl WinitWindowWrapper {
             }
             WindowSettingsChanged::ScaleFactor(user_scale_factor) => {
                 for window_id in window_ids.iter() {
-                    if let Some(route) = self.routes.get_mut(window_id) {
+                    if let Some(route) = self.views.get_mut(window_id) {
                         let mut renderer = route.window.renderer.borrow_mut();
                         renderer.handle_user_scale_factor_change(user_scale_factor.into());
                         route.state.font_changed_last_frame = true;
@@ -653,7 +699,7 @@ impl WinitWindowWrapper {
                 let WindowSettings { opacity, .. } = self.settings.get::<WindowSettings>();
                 let transparent = opacity < 1.0;
                 for window_id in window_ids.iter() {
-                    if let Some(route) = self.routes.get(window_id) {
+                    if let Some(route) = self.views.get(window_id) {
                         let window = route.window.winit_window.clone();
                         window.set_blur(blur && transparent);
                     }
@@ -661,7 +707,7 @@ impl WinitWindowWrapper {
             }
             WindowSettingsChanged::MessageAreaDragSelection(enabled) if !enabled => {
                 for window_id in window_ids.iter() {
-                    if let Some(route) = self.routes.get(window_id) {
+                    if let Some(route) = self.views.get(window_id) {
                         route.window.mouse_manager.borrow_mut().clear_message_selection();
                         route.window.renderer.borrow_mut().set_message_selection(None);
                     }
@@ -669,7 +715,7 @@ impl WinitWindowWrapper {
             }
             WindowSettingsChanged::Opacity(..) | WindowSettingsChanged::NormalOpacity(..) => {
                 for window_id in window_ids.iter() {
-                    if let Some(route) = self.routes.get(window_id) {
+                    if let Some(route) = self.views.get(window_id) {
                         let mut renderer = route.window.renderer.borrow_mut();
                         renderer.prepare_lines(true);
                     }
@@ -696,7 +742,7 @@ impl WinitWindowWrapper {
             | RendererSettingsChanged::TextContrast(..)
             | RendererSettingsChanged::PixelGeometry(..) => {
                 for window_id in window_ids.iter() {
-                    if let Some(route) = self.routes.get_mut(window_id) {
+                    if let Some(route) = self.views.get_mut(window_id) {
                         let mut skia_renderer = route.window.skia_renderer.borrow_mut();
                         skia_renderer.resize();
                         route.state.font_changed_last_frame = true;
@@ -708,7 +754,7 @@ impl WinitWindowWrapper {
     }
 
     pub fn handle_title_changed(&mut self, window_id: WindowId, new_title: String) {
-        if let Some(route) = self.routes.get_mut(&window_id) {
+        if let Some(route) = self.views.get_mut(&window_id) {
             let window = route.window.winit_window.clone();
             route.window.title = new_title.clone();
             window.set_title(&new_title);
@@ -726,7 +772,7 @@ impl WinitWindowWrapper {
     }
 
     fn apply_theme_for_window(&self, window_id: WindowId) {
-        if let Some(route) = self.routes.get(&window_id) {
+        if let Some(route) = self.views.get(&window_id) {
             let window = route.window.winit_window.clone();
             let theme = self.get_theme_for(route.state.inferred_theme);
             window.set_theme(theme);
@@ -734,7 +780,7 @@ impl WinitWindowWrapper {
     }
 
     pub fn send_font_names(&self, window_id: WindowId) {
-        let Some(route) = self.routes.get(&window_id) else {
+        let Some(route) = self.views.get(&window_id) else {
             return;
         };
         let renderer = route.window.renderer.borrow();
@@ -744,7 +790,7 @@ impl WinitWindowWrapper {
     }
 
     pub fn handle_quit(&mut self, window_id: WindowId) {
-        let Some(route) = self.routes.get(&window_id) else {
+        let Some(route) = self.views.get(&window_id) else {
             return;
         };
         let neovim_handler = &route.window.neovim_handler;
@@ -752,7 +798,10 @@ impl WinitWindowWrapper {
     }
 
     pub fn handle_focus_lost(&mut self, window_id: WindowId) {
-        let Some(route) = self.routes.get(&window_id) else {
+        if !self.focused_views.remove(&window_id) || !self.focused_views.is_empty() {
+            return;
+        }
+        let Some(route) = self.views.get(&window_id) else {
             return;
         };
         let neovim_handler = &route.window.neovim_handler;
@@ -761,14 +810,20 @@ impl WinitWindowWrapper {
 
     pub fn handle_focus_gained(&mut self, window_id: WindowId) {
         {
-            let Some(route) = self.routes.get(&window_id) else {
+            let focused_before = !self.focused_views.is_empty();
+            self.focused_views.insert(window_id);
+            let Some(route) = self.views.get(&window_id) else {
                 return;
             };
 
             #[cfg(target_os = "macos")]
             route.window.with_macos_feature(|feature| feature.refresh_inline_system_tabs());
 
-            set_active_route_handler(route.route_id);
+            set_active_route_handler(route.session_id);
+            // Another window of this session already had focus: the session never lost it.
+            if focused_before {
+                return;
+            }
             let neovim_handler = &route.window.neovim_handler;
             send_ui(ParallelCommand::FocusGained, neovim_handler);
             // Got focus back after being minimized previously
@@ -776,7 +831,7 @@ impl WinitWindowWrapper {
                 // Sending <NOP> after suspend triggers the `VimResume` AutoCmd
                 send_ui(SerialCommand::Keyboard("<NOP>".into()), neovim_handler);
 
-                if let Some(route) = self.routes.get_mut(&window_id) {
+                if let Some(route) = self.views.get_mut(&window_id) {
                     route.state.is_minimized = false;
                 }
             }
@@ -796,7 +851,7 @@ impl WinitWindowWrapper {
             return Some(OverlayEvent::Unchanged);
         }
 
-        let route = self.routes.get_mut(&window_id)?;
+        let route = self.views.get_mut(&window_id)?;
         let neovim_handler = &route.window.neovim_handler;
 
         let mouse_result = {
@@ -846,7 +901,7 @@ impl WinitWindowWrapper {
         let mut resized = false;
 
         {
-            let Some(route) = self.routes.get_mut(&window_id) else {
+            let Some(route) = self.views.get_mut(&window_id) else {
                 return false;
             };
             let neovim_handler = &route.window.neovim_handler;
@@ -854,7 +909,13 @@ impl WinitWindowWrapper {
             match event {
                 WindowEvent::CloseRequested => {
                     tracy_zone!("CloseRequested");
-                    self.handle_quit(window_id);
+                    // Closing a window of a session that has others merges its canvas back
+                    // into a remaining one; only the last window quits Neovim.
+                    if self.views.len() > 1 {
+                        self.close_view(window_id);
+                    } else {
+                        self.handle_quit(window_id);
+                    }
                 }
                 WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                     tracy_zone!("ScaleFactorChanged");
@@ -952,7 +1013,7 @@ impl WinitWindowWrapper {
         window_id: WindowId,
         action: MessageSelectionEvent,
     ) -> bool {
-        let Some(route) = self.routes.get(&window_id) else {
+        let Some(route) = self.views.get(&window_id) else {
             return false;
         };
 
@@ -975,7 +1036,7 @@ impl WinitWindowWrapper {
     }
 
     fn copy_message_selection(&self, window_id: WindowId, selection: MessageSelection) {
-        let Some(route) = self.routes.get(&window_id) else {
+        let Some(route) = self.views.get(&window_id) else {
             return;
         };
         let renderer = route.window.renderer.borrow();
@@ -1035,10 +1096,10 @@ impl WinitWindowWrapper {
 
         match payload {
             UserEvent::DrawCommandBatch(batch) => match target {
-                EventTarget::Window(window_id) => self.handle_draw_commands(window_id, batch),
-                EventTarget::Route(route_id) => {
-                    self.handle_draw_commands_for_route(route_id, batch)
+                EventTarget::View(session_id) => {
+                    self.handle_draw_commands_for_session(session_id, batch)
                 }
+                EventTarget::Canvas(canvas) => self.handle_draw_commands_for_canvas(canvas, batch),
                 _ => log::warn!("DrawCommandBatch event missing window/route target"),
             },
             UserEvent::WindowCommand(e) => {
@@ -1062,7 +1123,7 @@ impl WinitWindowWrapper {
     }
 
     pub fn clear_renderer(&mut self, window_id: WindowId) {
-        if let Some(route) = self.routes.get(&window_id) {
+        if let Some(route) = self.views.get(&window_id) {
             let mut renderer = route.window.renderer.borrow_mut();
             renderer.clear();
             #[cfg(target_os = "macos")]
@@ -1076,7 +1137,7 @@ impl WinitWindowWrapper {
         tracy_zone!("draw_frame");
 
         let content_rect = self.get_content_pixel_rect_from_window(window_id);
-        let Some(route) = self.routes.get_mut(&window_id) else {
+        let Some(route) = self.views.get_mut(&window_id) else {
             return;
         };
         let window = route.window.winit_window.clone();
@@ -1116,13 +1177,13 @@ impl WinitWindowWrapper {
     }
 
     pub fn refresh_rate_for_window(&self, window_id: WindowId, settings: &Settings) -> Option<f32> {
-        let route = self.routes.get(&window_id)?;
+        let route = self.views.get(&window_id)?;
         let vsync = route.state.vsync.as_ref()?;
         Some(vsync.get_refresh_rate(&route.window.winit_window, settings))
     }
 
     pub fn request_redraw_for_window(&mut self, window_id: WindowId) -> Option<bool> {
-        let route = self.routes.get_mut(&window_id)?;
+        let route = self.views.get_mut(&window_id)?;
         let vsync = route.state.vsync.as_mut()?;
         if vsync.uses_winit_throttling() {
             vsync.request_redraw(&route.window.winit_window);
@@ -1134,7 +1195,7 @@ impl WinitWindowWrapper {
 
     pub fn animate_frame(&mut self, window_id: WindowId, dt: f32) -> bool {
         tracy_zone!("animate_frame", 0);
-        let route = match self.routes.get(&window_id) {
+        let route = match self.views.get(&window_id) {
             Some(route) => route,
             None => return false,
         };
@@ -1152,75 +1213,58 @@ impl WinitWindowWrapper {
         res
     }
 
+    /// Opens the OS window that shows the session that asked for one.
+    ///
+    /// There is one connection, and it is what requests its window: Neovim attaches, the
+    /// first draw batch says the screen should be shown, and this creates the view. Another
+    /// window is another view of the same session, created by [`Self::create_view`].
     pub fn try_create_window(
         &mut self,
         event_loop: &ActiveEventLoop,
         proxy: &EventLoopProxy<EventPayload>,
-        cwd: Option<&Path>,
-        args: Option<OpenArgs>,
     ) {
-        let creating_initial_window = self.routes.is_empty();
-        let route_id = if creating_initial_window {
-            if self.ui_state != UIState::WaitingForWindowCreate {
-                return;
-            }
+        if self.ui_state != UIState::WaitingForWindowCreate {
+            return;
+        }
 
-            let Some(route_id) = self.pending_window_creation_route.take() else {
-                return;
-            };
-
-            route_id
-        } else {
-            RouteId::next()
+        let Some(session_id) = self.pending_window_creation.take() else {
+            return;
         };
 
+        self.create_view(event_loop, proxy, session_id, crate::editor::DEFAULT_CANVAS);
+    }
+
+    /// Opens an OS window showing `canvas` of the session. Launches nothing: the session is
+    /// the connection, and this is one more place its layout is drawn.
+    pub fn create_view(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        proxy: &EventLoopProxy<EventPayload>,
+        session_id: SessionId,
+        canvas: u64,
+    ) -> Option<WindowId> {
         tracy_zone!("try_create_window");
 
         let persisted_window_settings = load_last_window_settings().ok();
-        let mut desired_window_size =
+        let desired_window_size =
             determine_window_size(persisted_window_settings.as_ref(), &self.settings.clone());
-        let mut desired_grid_size =
-            determine_grid_size(&desired_window_size, persisted_window_settings);
 
         #[cfg(target_os = "macos")]
         let mut host_window_position: Option<winit::dpi::PhysicalPosition<i32>> = None;
         #[cfg(target_os = "macos")]
         let mut host_tab: Option<platform::HostTab> = None;
 
-        if !self.routes.is_empty()
-            && let Some(host_id) = self.get_focused_route()
-            && let Some(host_route) = self.routes.get(&host_id)
-        {
-            desired_window_size = WindowSize::Size(host_route.window.last_applied_window_size);
-            desired_grid_size = host_route.window.last_synced_grid_size.or_else(|| {
-                let renderer = host_route.window.renderer.borrow();
-                Some(renderer.get_grid_size())
-            });
-            #[cfg(target_os = "macos")]
-            {
-                host_window_position = host_route.window.winit_window.outer_position().ok();
-                host_tab = self
-                    .macos_feature_for_window(host_id)
-                    .and_then(|feature| feature.borrow().host_tab_for_new_window());
-            }
-        }
-        let initial_inferred_theme = if creating_initial_window {
-            self.route_cores.get(&route_id).and_then(|route_core| route_core.inferred_theme)
-        } else {
-            None
-        };
+        let initial_inferred_theme = self
+            .session
+            .as_ref()
+            .filter(|session| session.session_id == session_id)
+            .and_then(|session| session.inferred_theme);
         let theme = self.get_theme_for(initial_inferred_theme);
         let maximized = matches!(desired_window_size, WindowSize::Maximized);
         let window_config = create_window(event_loop, maximized, "Neovide", &self.settings, theme);
         let window = Rc::new(window_config.window.clone());
-        let mut route_title = String::from("Neovide");
-        #[cfg(target_os = "macos")]
-        let mut route_document = platform::DocumentState::default();
-        let mut route_last_synced_grid_size = None;
-        let mut route_inferred_theme = None;
-        let mut route_mouse_enabled = true;
-        let mut should_apply_initial_window_size = false;
-        let mut route_font_changed_last_frame = false;
+        // Everything the view inherits from its session is read below, where the session is
+        // taken; nothing is guessed here.
 
         let WindowSettings {
             input_ime,
@@ -1255,62 +1299,38 @@ impl WinitWindowWrapper {
         let route_launch_config =
             self.route_launch_config_for_window_creation(args.as_ref(), creating_initial_window);
 
-        let (renderer, neovim_handler, route_pending_initial_window_size, route_cwd) =
-            if creating_initial_window {
-                let Some(route_core) = self.route_cores.remove(&route_id) else {
-                    log::warn!("Missing pending route core for initial route {route_id:?}");
-                    return;
-                };
-                debug_assert_eq!(route_core.route_id, route_id);
-                route_title = route_core.title;
-                #[cfg(target_os = "macos")]
-                {
-                    route_document = route_core.document;
-                }
-                route_last_synced_grid_size = route_core.last_synced_grid_size;
-                route_inferred_theme = route_core.inferred_theme;
-                route_mouse_enabled = route_core.mouse_enabled;
-                should_apply_initial_window_size = route_core.should_show_observed;
-                route_font_changed_last_frame = route_core.font_changed_last_frame;
-                (
-                    route_core.renderer,
-                    route_core.neovim_handler,
-                    route_core.pending_initial_window_size,
-                    route_core.cwd,
-                )
-            } else {
-                let config = Config::init();
-                let renderer = Rc::new(RefCell::new(Box::new(Renderer::new(
-                    1.0,
-                    config.clone(),
-                    self.settings.clone(),
-                ))));
-
-                let runtime =
-                    self.runtime.as_mut().expect("Neovim runtime has not been initialized");
-                let neovim_handler = match runtime.launch(
-                    route_id,
-                    proxy.clone(),
-                    desired_grid_size,
-                    self.runtime_tracker.clone(),
-                    self.settings.clone(),
-                    &config,
-                    cwd,
-                    args.map_or(OpenMode::None, OpenMode::Args),
-                ) {
-                    Ok(handler) => handler,
-                    Err(err) => {
-                        let msg = format!("Failed to launch neovim runtime: {err:?}");
-                        log::error!("{msg}");
-                        let _ = proxy.send_event(EventPayload::all(UserEvent::NeovimLaunchError {
-                            message: msg,
-                        }));
-                        return;
-                    }
-                };
-
-                (renderer, neovim_handler, None, cwd.map(Path::to_path_buf))
-            };
+        // The view takes a handle on the session's renderer and handler; the session keeps
+        // them, because it outlives the window. It also has to exist by now: it is what
+        // Neovim is attached to, and what asked for this window in the first place.
+        let first_view = self.views.is_empty();
+        let Some(session) =
+            self.session.as_mut().filter(|session| session.session_id == session_id)
+        else {
+            log::warn!("No session for window {session_id:?}");
+            return None;
+        };
+        let view_title = session.title.clone();
+        let view_last_synced_grid_size = session.last_synced_grid_size;
+        let view_inferred_theme = session.inferred_theme;
+        let view_mouse_enabled = session.mouse_enabled;
+        let should_apply_initial_window_size = session.should_show_observed;
+        let view_font_changed_last_frame = session.font_changed_last_frame;
+        let renderer = if first_view {
+            // The first window shows what was drawn before it existed: the session's
+            // renderer is where that content collected, and the two share it.
+            session.renderer.clone()
+        } else {
+            // A canvas that appears later starts empty. The session's renderer holds the
+            // content of the first canvas, which is not this window's to show.
+            Rc::new(RefCell::new(Box::new(Renderer::new(
+                1.0,
+                Config::init(),
+                self.settings.clone(),
+            ))))
+        };
+        let neovim_handler = session.neovim_handler.clone();
+        let view_pending_initial_window_size = session.pending_initial_window_size.clone();
+        let view_cwd = session.cwd.clone();
 
         window.set_ime_allowed(input_ime);
 
@@ -1333,7 +1353,7 @@ impl WinitWindowWrapper {
             }
         };
         if pending_initial_window_size.is_none() {
-            pending_initial_window_size = route_pending_initial_window_size;
+            pending_initial_window_size = view_pending_initial_window_size;
         }
         if !maximized && let Some(size) = initial_pixel_size {
             tracy_zone!("request_inner_size");
@@ -1392,7 +1412,7 @@ impl WinitWindowWrapper {
 
         // Create a separate binding for the mutable borrow
         let window = skia_renderer.borrow_mut().window();
-        window.set_title(&route_title);
+        window.set_title(&view_title);
 
         #[cfg(target_os = "windows")]
         platform::set_initial_window_appearance(
@@ -1428,35 +1448,21 @@ impl WinitWindowWrapper {
             VSync::new(vsync_enabled, skia_renderer_ref, proxy.clone(), self.settings.clone());
 
         // It's important that this is created before the window is resized, since it can change the padding and affect the size
-        #[cfg(target_os = "macos")]
-        let macos_feature = platform::create_window_feature(
-            &window,
-            self.settings.clone(),
-            neovim_handler.clone(),
-            &renderer,
-            creating_initial_window,
-            host_tab,
-        );
-
-        if creating_initial_window {
-            self.ui_state = if should_apply_initial_window_size {
-                UIState::FirstFrame
-            } else {
-                UIState::Initing
-            };
-        }
+        self.ui_state =
+            if should_apply_initial_window_size { UIState::FirstFrame } else { UIState::Initing };
 
         let mouse_manager = MouseManager::new(self.settings.clone());
         let mut mouse_manager = mouse_manager;
-        mouse_manager.enabled = route_mouse_enabled;
-        let mut state = RouteState::new();
+        mouse_manager.enabled = view_mouse_enabled;
+        let mut state = ViewState::new();
         state.saved_inner_size = saved_inner_size;
         state.vsync = Some(vsync);
-        state.inferred_theme = route_inferred_theme;
-        state.font_changed_last_frame = route_font_changed_last_frame;
-        let route = Route {
-            route_id,
-            window: RouteWindow {
+        state.inferred_theme = view_inferred_theme;
+        state.font_changed_last_frame = view_font_changed_last_frame;
+        let route = View {
+            session_id,
+            canvas,
+            window: ViewWindow {
                 renderer,
                 skia_renderer: skia_renderer.clone(),
                 winit_window: window.clone(),
@@ -1464,23 +1470,23 @@ impl WinitWindowWrapper {
                 mouse_manager: Rc::new(RefCell::new(Box::new(mouse_manager))),
                 #[cfg(target_os = "macos")]
                 macos_feature: Some(Rc::new(RefCell::new(Box::new(macos_feature)))),
-                title: route_title,
+                title: view_title,
                 #[cfg(target_os = "macos")]
-                document: route_document,
+                document: view_document,
                 last_applied_window_size: saved_inner_size,
-                last_synced_grid_size: route_last_synced_grid_size,
+                last_synced_grid_size: view_last_synced_grid_size,
             },
-            cwd: route_cwd,
+            cwd: view_cwd,
             pending_initial_window_size,
             state,
             #[cfg(target_os = "macos")]
             launch_config: route_launch_config,
         };
-        self.routes.insert(window.id(), route);
+        self.views.insert(window.id(), route);
         #[cfg(target_os = "macos")]
         self.apply_document_state(window.id());
         self.apply_theme_for_window(window.id());
-        set_active_route_handler(route_id);
+        set_active_route_handler(session_id);
         #[cfg(target_os = "macos")]
         {
             self.record_window_usage(window.id());
@@ -1492,23 +1498,111 @@ impl WinitWindowWrapper {
             self.apply_pending_initial_window_size(window.id());
         }
 
-        if !creating_initial_window {
-            window.set_visible(true);
-            #[cfg(target_os = "macos")]
-            if let Some(feature) = self.macos_feature_for_window(window.id()) {
-                feature.borrow().activate_and_focus();
-            }
-        }
-
         {
             tracy_zone!("request_redraw");
             window.request_redraw();
+        }
+
+        Some(window.id())
+    }
+
+    /// Shows a parked window again, for `canvas`, instead of creating another one.
+    ///
+    /// A parked window keeps its GPU context: creating a replacement for every popout
+    /// would leak one per window closed, and destroying it is what the drivers here do
+    /// not survive.
+    fn reuse_parked_view(&mut self, canvas: u64) -> Option<WindowId> {
+        let mut view = self.parked_views.pop()?;
+        view.canvas = canvas;
+        {
+            // It still holds the content of the canvas it showed last; the redraw that
+            // follows this fills in the one it shows now.
+            let mut renderer = view.window.renderer.borrow_mut();
+            renderer.clear();
+        }
+        let window_id = view.window.winit_window.id();
+        view.window.winit_window.set_visible(true);
+        view.window.winit_window.request_redraw();
+        set_active_route_handler(view.session_id);
+        self.views.insert(window_id, view);
+        Some(window_id)
+    }
+
+    /// The lowest canvas no window shows. Canvas 0 is the first window's.
+    fn free_canvas(&self) -> u64 {
+        let used: Vec<u64> = self.views.values().map(|view| view.canvas).collect();
+        (1..).find(|canvas| !used.contains(canvas)).unwrap_or(1)
+    }
+
+    /// Moves the window the cursor is in into a new OS window of the same session.
+    ///
+    /// The editor owns the layout, so it is told which canvas appeared and that the window
+    /// moved; Neovim is then asked to redraw, because the new window's renderer holds none
+    /// of the content that was drawn into the old one.
+    pub fn popout_current_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        proxy: &EventLoopProxy<EventPayload>,
+    ) {
+        let Some(session_id) = self.session.as_ref().map(|session| session.session_id) else {
+            return;
+        };
+        let canvas = self.free_canvas();
+        let window_id = self
+            .reuse_parked_view(canvas)
+            .or_else(|| self.create_view(event_loop, proxy, session_id, canvas));
+        let Some(window_id) = window_id else {
+            return;
+        };
+        let grid_size =
+            self.views.get(&window_id).map(|view| view.window.renderer.borrow().get_grid_size());
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        if let Some(grid_size) = grid_size {
+            session.commands.send(EditorCommand::SetCanvasSize {
+                canvas,
+                size: crate::editor::Size::new(grid_size.width as u64, grid_size.height as u64),
+            });
+        }
+        session.commands.send(EditorCommand::MoveCurrentWindowToCanvas(canvas));
+        redraw_everything(&session.neovim_handler);
+        // The session already passed `UIState::FirstFrame` with its first window, so the
+        // draw path will not show this one: nothing has been drawn into it yet.
+        if let Some(view) = self.views.get(&window_id) {
+            view.window.winit_window.set_visible(true);
+            view.window.winit_window.request_redraw();
+        }
+    }
+
+    /// Closes a window of a session that has others: its canvas merges back into one.
+    fn close_view(&mut self, window_id: WindowId) {
+        let Some(view) = self.views.remove(&window_id) else {
+            return;
+        };
+        self.focused_views.remove(&window_id);
+        let canvas = view.canvas;
+        let into = self
+            .views
+            .values()
+            .map(|view| view.canvas)
+            .min()
+            .unwrap_or(crate::editor::DEFAULT_CANVAS);
+        // Wayland has no way to hide a toplevel: a client that hides one destroys the
+        // surface. Destroying it is what the GPU drivers here do not survive while another
+        // window draws, so the window is minimized instead and the view parked.
+        view.window.winit_window.set_visible(false);
+        view.window.winit_window.set_minimized(true);
+        self.parked_views.push(view);
+        if let Some(session) = self.session.as_ref() {
+            session.commands.send(EditorCommand::MergeCanvas { from: canvas, into });
+            redraw_everything(&session.neovim_handler);
         }
     }
 
     pub fn handle_draw_commands(&mut self, window_id: WindowId, batch: Vec<DrawCommand>) {
         tracy_zone!("handle_draw_commands");
-        let Some(route) = self.routes.get(&window_id) else {
+        let Some(route) = self.views.get(&window_id) else {
             return;
         };
 
@@ -1526,7 +1620,7 @@ impl WinitWindowWrapper {
             &route.window.neovim_handler,
         );
 
-        if let Some(route) = self.routes.get_mut(&window_id) {
+        if let Some(route) = self.views.get_mut(&window_id) {
             route.state.font_changed_last_frame |= handle_draw_commands_result.font_changed;
         }
 
@@ -1540,39 +1634,42 @@ impl WinitWindowWrapper {
         }
     }
 
-    pub fn handle_draw_commands_for_route(&mut self, route_id: RouteId, batch: Vec<DrawCommand>) {
-        if let Some(window_id) = self.window_id_for_route(route_id) {
+    pub fn handle_draw_commands_for_session(
+        &mut self,
+        session_id: SessionId,
+        batch: Vec<DrawCommand>,
+    ) {
+        if let Some(window_id) = self.view_for_session(session_id) {
             self.handle_draw_commands(window_id, batch);
             return;
         }
 
-        let Some(route_core) = self.route_cores.get_mut(&route_id) else {
+        let Some(session) =
+            self.session.as_mut().filter(|session| session.session_id == session_id)
+        else {
             return;
         };
 
         let mut handle_draw_commands_result = {
-            let mut renderer = route_core.renderer.borrow_mut();
+            let mut renderer = session.renderer.borrow_mut();
             renderer.handle_draw_commands(batch)
         };
 
-        route_core.font_changed_last_frame |= handle_draw_commands_result.font_changed;
-        flush_startup_messages_if_ready(
-            &mut handle_draw_commands_result,
-            &route_core.neovim_handler,
-        );
+        session.font_changed_last_frame |= handle_draw_commands_result.font_changed;
+        flush_startup_messages_if_ready(&mut handle_draw_commands_result, &session.neovim_handler);
 
         if handle_draw_commands_result.should_show {
-            route_core.should_show_observed = true;
+            session.should_show_observed = true;
             if self.ui_state == UIState::Initing {
-                log::info!("Route ready for initial window creation");
-                self.pending_window_creation_route = Some(route_id);
+                log::info!("View ready for initial window creation");
+                self.pending_window_creation = Some(session_id);
                 self.ui_state = UIState::WaitingForWindowCreate;
             }
         }
     }
 
     fn apply_pending_initial_window_size(&mut self, window_id: WindowId) {
-        let pending = match self.routes.get(&window_id) {
+        let pending = match self.views.get(&window_id) {
             Some(route) => match &route.pending_initial_window_size {
                 Some(value) => value.clone(),
                 None => return,
@@ -1580,7 +1677,7 @@ impl WinitWindowWrapper {
             None => return,
         };
 
-        let window = match self.routes.get(&window_id) {
+        let window = match self.views.get(&window_id) {
             Some(route) => route.window.winit_window.clone(),
             None => return,
         };
@@ -1592,7 +1689,7 @@ impl WinitWindowWrapper {
                     .request_inner_size(PhysicalSize::new(window_size.width, window_size.height));
             }
             WindowSize::NeovimGrid => {
-                let grid_size = match self.routes.get(&window_id) {
+                let grid_size = match self.views.get(&window_id) {
                     Some(route) => {
                         let renderer = route.window.renderer.borrow();
                         renderer.get_grid_size()
@@ -1611,41 +1708,43 @@ impl WinitWindowWrapper {
             }
         }
 
-        if let Some(route) = self.routes.get_mut(&window_id) {
+        if let Some(route) = self.views.get_mut(&window_id) {
             route.pending_initial_window_size = None;
         }
     }
 
     /// Stage a neovim-requested switch until `NeovimExited` for this route. The
-    /// route may still be a `RouteCore` with no window. Keep its renderer and
+    /// route may still be a `Session` with no window. Keep its renderer and
     /// grid intact while waiting. A restart can fail to quit the old server.
     pub fn queue_session_transition(
         &mut self,
-        route_id: RouteId,
+        session_id: SessionId,
         request_id: u64,
         transition: SessionTransition,
     ) {
-        let grid_size = if let Some(window_id) = self.window_id_for_route(route_id) {
-            match self.routes.get(&window_id) {
+        let grid_size = if let Some(window_id) = self.view_for_session(session_id) {
+            match self.views.get(&window_id) {
                 Some(route) => route.window.renderer.borrow().get_grid_size(),
                 None => return,
             }
         } else {
-            let Some(route_core) = self.route_cores.get(&route_id) else {
+            let Some(session) =
+                self.session.as_ref().filter(|session| session.session_id == session_id)
+            else {
                 return;
             };
-            route_core.renderer.borrow().get_grid_size()
+            session.renderer.borrow().get_grid_size()
         };
 
         self.pending_transition
-            .insert(route_id, TransitionRequest { request_id, transition, grid_size });
+            .insert(session_id, TransitionRequest { request_id, transition, grid_size });
     }
 
     /// Discard only the pending restart whose ID matches a probe response from
     /// the surviving old server. A later transition on the same route keeps its
     /// place in the queue.
-    pub fn cancel_aborted_restart(&mut self, route_id: RouteId, request_id: u64) {
-        self.pending_transition.cancel_aborted_restart(route_id, request_id);
+    pub fn cancel_aborted_restart(&mut self, session_id: SessionId, request_id: u64) {
+        self.pending_transition.cancel_aborted_restart(session_id, request_id);
     }
 
     /// Clear the old renderer after a replacement session attaches. A failed
@@ -1653,27 +1752,30 @@ impl WinitWindowWrapper {
     /// contain only cells changed since the UI detached. Resetting the attr
     /// `last_synced_grid_size` makes the next window update resize a new server
     /// even when the dimensions are unchanged.
-    fn prepare_route_for_transition(&mut self, route_id: RouteId) {
-        if let Some(window_id) = self.window_id_for_route(route_id) {
+    fn prepare_route_for_transition(&mut self, session_id: SessionId) {
+        if let Some(window_id) = self.view_for_session(session_id) {
             self.clear_renderer(window_id);
-            if let Some(route) = self.routes.get_mut(&window_id) {
+            if let Some(route) = self.views.get_mut(&window_id) {
                 route.window.last_synced_grid_size = None;
             }
-        } else if let Some(route_core) = self.route_cores.get_mut(&route_id) {
-            route_core.renderer.borrow_mut().clear();
-            route_core.last_synced_grid_size = None;
+        } else if let Some(session) =
+            self.session.as_mut().filter(|session| session.session_id == session_id)
+        {
+            session.renderer.borrow_mut().clear();
+            session.last_synced_grid_size = None;
         }
     }
 
     fn attach_neovim_route(
         &mut self,
-        route_id: RouteId,
+        session_id: SessionId,
         grid_size: GridSize<u32>,
         target: SessionTarget<'_>,
         proxy: &EventLoopProxy<EventPayload>,
     ) -> anyhow::Result<()> {
-        let handler = self.neovim_handler_for_route(route_id).context("Missing neovim handler")?;
-        let cwd = self.route_cwd(route_id);
+        let handler =
+            self.neovim_handler_for_route(session_id).context("Missing neovim handler")?;
+        let cwd = self.view_cwd(session_id);
         // A missing runtime cannot attach the replacement. Leave the old
         // renderer untouched until the exit handler removes this route.
         if self.runtime.is_none() {
@@ -1681,7 +1783,7 @@ impl WinitWindowWrapper {
         }
 
         self.runtime.as_mut().expect("runtime checked above").replace_session(
-            route_id,
+            session_id,
             proxy.clone(),
             handler,
             grid_size,
@@ -1691,12 +1793,15 @@ impl WinitWindowWrapper {
         )
     }
 
-    fn route_cwd(&self, route_id: RouteId) -> Option<PathBuf> {
-        if let Some(window_id) = self.window_id_for_route(route_id) {
-            return self.routes.get(&window_id).and_then(|route| route.cwd.clone());
+    fn view_cwd(&self, session_id: SessionId) -> Option<PathBuf> {
+        if let Some(window_id) = self.view_for_session(session_id) {
+            return self.views.get(&window_id).and_then(|route| route.cwd.clone());
         }
 
-        self.route_cores.get(&route_id).and_then(|route_core| route_core.cwd.clone())
+        self.session
+            .as_ref()
+            .filter(|session| session.session_id == session_id)
+            .and_then(|session| session.cwd.clone())
     }
 
     /// Reattach to the previous server when a requested connection fails. Neovim
@@ -1706,7 +1811,7 @@ impl WinitWindowWrapper {
     /// previous address returns the initial connection error.
     fn retry_previous_server(
         &mut self,
-        route_id: RouteId,
+        session_id: SessionId,
         request: &TransitionRequest,
         connect_error: anyhow::Error,
         proxy: &EventLoopProxy<EventPayload>,
@@ -1721,7 +1826,7 @@ impl WinitWindowWrapper {
         };
 
         let recovery = self.attach_neovim_route(
-            route_id,
+            session_id,
             request.grid_size,
             SessionTarget::Transition(&fallback),
             proxy,
@@ -1741,7 +1846,7 @@ impl WinitWindowWrapper {
         );
 
         self.report_recovered_connect(
-            route_id,
+            session_id,
             message,
             "Could not connect. Reconnected to previous server.",
             proxy,
@@ -1757,7 +1862,7 @@ impl WinitWindowWrapper {
     /// server that exited. Restart does not take this path.
     fn start_fresh_session_after_connect(
         &mut self,
-        route_id: RouteId,
+        session_id: SessionId,
         request: &TransitionRequest,
         connect_error: anyhow::Error,
         proxy: &EventLoopProxy<EventPayload>,
@@ -1767,7 +1872,7 @@ impl WinitWindowWrapper {
         }
 
         let recovery = self.attach_neovim_route(
-            route_id,
+            session_id,
             request.grid_size,
             SessionTarget::FreshEmbedded,
             proxy,
@@ -1780,7 +1885,7 @@ impl WinitWindowWrapper {
 
         // A new embedded process cannot use the old frame so we clear after
         // attachment succeeds before its redraws reach the renderer.
-        self.prepare_route_for_transition(route_id);
+        self.prepare_route_for_transition(session_id);
 
         let address = request.transition.address();
         let message = format!(
@@ -1789,7 +1894,7 @@ impl WinitWindowWrapper {
         );
 
         self.report_recovered_connect(
-            route_id,
+            session_id,
             message,
             "Could not connect. Started a new local session.",
             proxy,
@@ -1800,14 +1905,14 @@ impl WinitWindowWrapper {
 
     fn report_recovered_connect(
         &self,
-        route_id: RouteId,
+        session_id: SessionId,
         message: String,
         summary: &str,
         proxy: &EventLoopProxy<EventPayload>,
     ) {
         log::error!("{message}");
         if cfg!(target_os = "linux")
-            && let Some(handler) = self.neovim_handler_for_route(route_id)
+            && let Some(handler) = self.neovim_handler_for_route(session_id)
         {
             // The recovered session can show its own error. A separate OpenGL
             // window can crash the active renderer on Wayland.
@@ -1816,7 +1921,7 @@ impl WinitWindowWrapper {
         }
 
         let notice = UserEvent::NeovimTransitionRecovered { message };
-        let event = EventPayload::for_route(notice, route_id);
+        let event = EventPayload::for_route(notice, session_id);
         let _ = proxy.send_event(event);
     }
 
@@ -1827,12 +1932,12 @@ impl WinitWindowWrapper {
     /// after every applicable recovery attempt fails.
     fn finish_pending_transition(
         &mut self,
-        route_id: RouteId,
+        session_id: SessionId,
         proxy: &EventLoopProxy<EventPayload>,
     ) -> Option<Result<(), TransitionFailure>> {
-        let request = self.pending_transition.take(route_id)?;
+        let request = self.pending_transition.take(session_id)?;
         let result = self.attach_neovim_route(
-            route_id,
+            session_id,
             request.grid_size,
             SessionTarget::Transition(&request.transition),
             proxy,
@@ -1841,15 +1946,15 @@ impl WinitWindowWrapper {
         // A failed attach may still recover the old screen. Reattaching to
         // the previous address may redraw only changed cells.
         if result.is_ok() && !request.transition.reuses_previous_address() {
-            self.prepare_route_for_transition(route_id);
+            self.prepare_route_for_transition(session_id);
         }
 
         let result = result.or_else(|connect_error| {
-            self.retry_previous_server(route_id, &request, connect_error, proxy)
+            self.retry_previous_server(session_id, &request, connect_error, proxy)
         });
 
         let result = result.or_else(|connect_error| {
-            self.start_fresh_session_after_connect(route_id, &request, connect_error, proxy)
+            self.start_fresh_session_after_connect(session_id, &request, connect_error, proxy)
         });
 
         Some(result.map_err(|cause| TransitionFailure { transition: request.transition, cause }))
@@ -1863,8 +1968,8 @@ impl WinitWindowWrapper {
         proxy: &EventLoopProxy<EventPayload>,
     ) -> Option<TransitionFailure> {
         let transition = self
-            .route_id_for_window(window_id)
-            .and_then(|route_id| self.finish_pending_transition(route_id, proxy));
+            .session_for_view(window_id)
+            .and_then(|session_id| self.finish_pending_transition(session_id, proxy));
 
         let transition_error = match transition {
             Some(Ok(())) => return None,
@@ -1872,7 +1977,7 @@ impl WinitWindowWrapper {
             None => None,
         };
 
-        if let Some(route) = self.routes.remove(&window_id) {
+        if let Some(route) = self.views.remove(&window_id) {
             let window = route.window.winit_window.clone();
             window.set_visible(false);
 
@@ -1887,7 +1992,7 @@ impl WinitWindowWrapper {
             drop(route);
         }
 
-        if self.routes.is_empty() {
+        if self.views.is_empty() {
             self.ui_state = UIState::Initing;
         }
 
@@ -1895,35 +2000,35 @@ impl WinitWindowWrapper {
     }
 
     /// Apply the session-exit decision even before a route has a window. Window
-    /// routes use `handle_neovim_exit`. A still-pending `RouteCore` is kept on
+    /// views use `handle_neovim_exit`. A still-pending `Session` is kept on
     /// successful attachment or removed when no replacement exists.
     pub fn handle_neovim_exit_route(
         &mut self,
-        route_id: RouteId,
+        session_id: SessionId,
         proxy: &EventLoopProxy<EventPayload>,
     ) -> Option<TransitionFailure> {
-        if let Some(window_id) = self.window_id_for_route(route_id) {
+        if let Some(window_id) = self.view_for_session(session_id) {
             let error = self.handle_neovim_exit(window_id, proxy);
-            if self.window_id_for_route(route_id).is_none() {
-                unregister_route_handler(route_id);
+            if self.view_for_session(session_id).is_none() {
+                unregister_route_handler(session_id);
             }
             return error;
         }
 
-        let transition_error = match self.finish_pending_transition(route_id, proxy) {
+        let transition_error = match self.finish_pending_transition(session_id, proxy) {
             Some(Ok(())) => return None,
             Some(Err(error)) => Some(error),
             None => None,
         };
 
-        self.route_cores.remove(&route_id);
-        unregister_route_handler(route_id);
+        self.session.take().filter(|session| session.session_id == session_id);
+        unregister_route_handler(session_id);
 
-        if self.pending_window_creation_route == Some(route_id) {
-            self.pending_window_creation_route = None;
+        if self.pending_window_creation == Some(session_id) {
+            self.pending_window_creation = None;
         }
 
-        if self.routes.is_empty() && self.route_cores.is_empty() {
+        if self.views.is_empty() && self.session.is_none() {
             self.ui_state = UIState::Initing;
         }
 
@@ -1966,7 +2071,7 @@ impl WinitWindowWrapper {
 
         #[cfg(target_os = "macos")]
         {
-            let window_ids: Vec<WindowId> = self.routes.keys().copied().collect();
+            let window_ids: Vec<WindowId> = self.views.keys().copied().collect();
             for window_id in window_ids {
                 if let Some(macos_feature) = self.macos_feature_for_window(window_id) {
                     macos_feature.borrow_mut().set_title_hidden(title_hidden);
@@ -1985,7 +2090,7 @@ impl WinitWindowWrapper {
         self.settings.set(&cmd_line_settings);
 
         let cursor = Cursor::Icon(mouse_cursor_icon.parse());
-        for route in self.routes.values() {
+        for route in self.views.values() {
             route.window.winit_window.set_cursor(cursor.clone());
         }
     }
@@ -1995,7 +2100,7 @@ impl WinitWindowWrapper {
             return;
         };
 
-        let window_ids: Vec<WindowId> = self.routes.keys().copied().collect();
+        let window_ids: Vec<WindowId> = self.views.keys().copied().collect();
         if Self::should_exit_maximized_state(&previous_geometry, &geometry) {
             self.set_windows_maximized(&window_ids, false);
         }
@@ -2052,7 +2157,7 @@ impl WinitWindowWrapper {
 
     fn set_windows_maximized(&self, window_ids: &[WindowId], maximized: bool) {
         for window_id in window_ids {
-            if let Some(route) = self.routes.get(window_id) {
+            if let Some(route) = self.views.get(window_id) {
                 route.window.winit_window.set_maximized(maximized);
             }
         }
@@ -2060,7 +2165,7 @@ impl WinitWindowWrapper {
 
     fn request_window_size_for(&self, window_ids: &[WindowId], size: PhysicalSize<u32>) {
         for window_id in window_ids {
-            if let Some(route) = self.routes.get(window_id) {
+            if let Some(route) = self.views.get(window_id) {
                 let _ = route.window.winit_window.request_inner_size(size);
             }
         }
@@ -2068,7 +2173,7 @@ impl WinitWindowWrapper {
 
     fn request_grid_size_for(&mut self, window_ids: &[WindowId], grid_size: GridSize<u32>) {
         for &window_id in window_ids {
-            if let Some(route) = self.routes.get_mut(&window_id) {
+            if let Some(route) = self.views.get_mut(&window_id) {
                 route.state.requested_columns = Some(grid_size.width);
                 route.state.requested_lines = Some(grid_size.height);
             }
@@ -2084,7 +2189,7 @@ impl WinitWindowWrapper {
 
         let window_ids = self.window_ids_for_target(target);
         for window_id in window_ids {
-            if let Some(route) = self.routes.get(&window_id) {
+            if let Some(route) = self.views.get(&window_id) {
                 let mut renderer = route.window.renderer.borrow_mut();
                 match update.percent {
                     Some(percent) if percent >= 100.0 => {
@@ -2131,8 +2236,8 @@ impl WinitWindowWrapper {
     }
 
     pub fn get_focused_route(&self) -> Option<WindowId> {
-        if let Some(id) = self.routes.iter().find_map(|(key, val)| {
-            if (!val.window.winit_window.has_focus() && self.routes.len() == 1)
+        if let Some(id) = self.views.iter().find_map(|(key, val)| {
+            if (!val.window.winit_window.has_focus() && self.views.len() == 1)
                 || val.window.winit_window.has_focus()
             {
                 Some(*key)
@@ -2150,65 +2255,86 @@ impl WinitWindowWrapper {
                 .window_mru
                 .iter()
                 .copied()
-                .find(|candidate| self.routes.contains_key(candidate))
+                .find(|candidate| self.views.contains_key(candidate))
             {
                 return Some(id);
             }
         }
 
-        self.routes.keys().next().copied()
+        self.views.keys().next().copied()
     }
 
-    pub fn window_id_for_route(&self, route_id: RouteId) -> Option<WindowId> {
-        self.routes
+    /// The window that shows `canvas`, if one does.
+    pub fn window_for_canvas(&self, canvas: u64) -> Option<WindowId> {
+        self.views
             .iter()
-            .find_map(|(window_id, route)| (route.route_id == route_id).then_some(*window_id))
+            .find_map(|(window_id, route)| (route.canvas == canvas).then_some(*window_id))
     }
 
-    pub fn route_id_for_window(&self, window_id: WindowId) -> Option<RouteId> {
-        self.routes.get(&window_id).map(|route| route.route_id)
+    /// Hands a canvas's draw batch to the window showing it.
+    ///
+    /// A batch can arrive before any window shows the canvas: the first one is sent as soon
+    /// as Neovim attaches, and the window follows. Then it goes to the session's renderer,
+    /// which is where the window takes it from when it appears — and it is what asks for
+    /// that window to be created, so dropping the batch here would leave the client with a
+    /// connection and no window.
+    pub fn handle_draw_commands_for_canvas(&mut self, canvas: u64, batch: Vec<DrawCommand>) {
+        if let Some(window_id) = self.window_for_canvas(canvas) {
+            self.handle_draw_commands(window_id, batch);
+        } else if let Some(session_id) = self.session.as_ref().map(|session| session.session_id) {
+            self.handle_draw_commands_for_session(session_id, batch);
+        }
     }
 
-    fn neovim_handler_for_route(&self, route_id: RouteId) -> Option<NeovimHandler> {
-        self.window_id_for_route(route_id)
+    pub fn view_for_session(&self, session_id: SessionId) -> Option<WindowId> {
+        self.views
+            .iter()
+            .find_map(|(window_id, route)| (route.session_id == session_id).then_some(*window_id))
+    }
+
+    pub fn session_for_view(&self, window_id: WindowId) -> Option<SessionId> {
+        self.views.get(&window_id).map(|route| route.session_id)
+    }
+
+    fn neovim_handler_for_route(&self, session_id: SessionId) -> Option<NeovimHandler> {
+        self.view_for_session(session_id)
             .and_then(|window_id| {
-                self.routes.get(&window_id).map(|route| route.window.neovim_handler.clone())
+                self.views.get(&window_id).map(|route| route.window.neovim_handler.clone())
             })
             .or_else(|| {
-                self.route_cores.get(&route_id).map(|route_core| route_core.neovim_handler.clone())
+                self.session
+                    .as_ref()
+                    .filter(|session| session.session_id == session_id)
+                    .map(|session| session.neovim_handler.clone())
             })
     }
 
     fn resolve_target_window_id(&self, target: EventTarget) -> Option<WindowId> {
         match target {
             EventTarget::Focused | EventTarget::All => self.get_focused_route(),
-            EventTarget::Route(route_id) => self.window_id_for_route(route_id),
-            EventTarget::Window(window_id) => {
-                self.routes.contains_key(&window_id).then_some(window_id)
-            }
+            EventTarget::View(session_id) => self.view_for_session(session_id),
+            EventTarget::Canvas(canvas) => self.window_for_canvas(canvas),
         }
     }
 
     fn window_ids_for_target(&self, target: EventTarget) -> Vec<WindowId> {
         match target {
-            EventTarget::All => self.routes.keys().copied().collect(),
+            EventTarget::All => self.views.keys().copied().collect(),
             EventTarget::Focused => self.get_focused_route().into_iter().collect(),
-            EventTarget::Route(route_id) => {
-                self.window_id_for_route(route_id).into_iter().collect()
+            EventTarget::View(session_id) => {
+                self.view_for_session(session_id).into_iter().collect()
             }
-            EventTarget::Window(window_id) => {
-                self.routes.contains_key(&window_id).then_some(window_id).into_iter().collect()
-            }
+            EventTarget::Canvas(canvas) => self.window_for_canvas(canvas).into_iter().collect(),
         }
     }
 
-    fn focused_route(&self) -> Option<&Route> {
-        self.resolve_target_window_id(EventTarget::Focused).and_then(|id| self.routes.get(&id))
+    fn focused_route(&self) -> Option<&View> {
+        self.resolve_target_window_id(EventTarget::Focused).and_then(|id| self.views.get(&id))
     }
 
-    fn focused_route_mut(&mut self) -> Option<&mut Route> {
+    fn focused_route_mut(&mut self) -> Option<&mut View> {
         let id = self.resolve_target_window_id(EventTarget::Focused)?;
-        self.routes.get_mut(&id)
+        self.views.get_mut(&id)
     }
 
     fn has_routes_for_target(&self, target: EventTarget) -> bool {
@@ -2217,7 +2343,7 @@ impl WinitWindowWrapper {
 
     pub fn prepare_frame(&mut self, window_id: WindowId) -> ShouldRender {
         tracy_zone!("prepare_frame", 0);
-        if !self.routes.contains_key(&window_id) {
+        if !self.views.contains_key(&window_id) {
             return ShouldRender::Wait;
         }
 
@@ -2225,7 +2351,7 @@ impl WinitWindowWrapper {
 
         let window_padding = self.calculate_window_padding(window_id);
         let padding_changed = self
-            .routes
+            .views
             .get(&window_id)
             .map(|route| route.state.window_padding != window_padding)
             .unwrap_or(false);
@@ -2238,13 +2364,13 @@ impl WinitWindowWrapper {
         }
 
         let is_minimized = self
-            .routes
+            .views
             .get(&window_id)
             .map(|route| route.window.winit_window.is_minimized() == Some(true))
             .unwrap_or(false);
 
         let resize_requested = self
-            .routes
+            .views
             .get(&window_id)
             .map(|route| {
                 route.state.requested_columns.is_some() || route.state.requested_lines.is_some()
@@ -2258,18 +2384,18 @@ impl WinitWindowWrapper {
         } else if !is_minimized {
             // NOTE: Only actually resize the grid when the window is not minimized
             // Some platforms return a zero size when that is the case, so we should not try to resize to that.
-            let new_window_size = match self.routes.get(&window_id) {
+            let new_window_size = match self.views.get(&window_id) {
                 Some(route) => route.window.winit_window.inner_size(),
                 None => return should_render,
             };
 
-            let live_grid_size = self.routes.get(&window_id).map(|route| {
+            let live_grid_size = self.views.get(&window_id).map(|route| {
                 let grid_scale = route.window.renderer.borrow().grid_renderer.grid_scale;
                 self.get_grid_size_from_window(window_id, grid_scale, MIN_GRID_SIZE)
             });
 
             let mut needs_window_update = false;
-            if let Some(route) = self.routes.get(&window_id)
+            if let Some(route) = self.views.get(&window_id)
                 && (route.state.saved_inner_size != new_window_size
                     || route.state.font_changed_last_frame
                     || padding_changed
@@ -2280,12 +2406,12 @@ impl WinitWindowWrapper {
             }
 
             if needs_window_update {
-                if let Some(route) = self.routes.get_mut(&window_id) {
+                if let Some(route) = self.views.get_mut(&window_id) {
                     route.state.window_padding = window_padding;
                     route.state.saved_inner_size = new_window_size;
                 }
                 self.update_grid_size_from_window(window_id);
-                if let Some(route) = self.routes.get_mut(&window_id) {
+                if let Some(route) = self.views.get_mut(&window_id) {
                     route.window.last_applied_window_size = route.state.saved_inner_size;
                 }
                 should_render = ShouldRender::Immediately;
@@ -2299,12 +2425,12 @@ impl WinitWindowWrapper {
 
         self.update_ime_position(window_id, false);
 
-        if let Some(route) = self.routes.get(&window_id) {
+        if let Some(route) = self.views.get(&window_id) {
             let mut renderer = route.window.renderer.borrow_mut();
             should_render.update(renderer.prepare_frame());
         }
 
-        if let Some(route) = self.routes.get_mut(&window_id)
+        if let Some(route) = self.views.get_mut(&window_id)
             && route.state.font_changed_last_frame
         {
             let mut renderer = route.window.renderer.borrow_mut();
@@ -2338,7 +2464,7 @@ impl WinitWindowWrapper {
             PixelSize::new(round_or_op(v.width, f32::ceil), round_or_op(v.height, f32::ceil))
         };
 
-        let Some(route) = self.routes.get(&window_id) else {
+        let Some(route) = self.views.get(&window_id) else {
             return PixelSize::new(0, 0);
         };
         let renderer = route.window.renderer.borrow();
@@ -2355,7 +2481,7 @@ impl WinitWindowWrapper {
 
     fn update_window_size_from_grid(&mut self, window_id: WindowId) {
         let grid_size = {
-            let Some(route) = self.routes.get_mut(&window_id) else {
+            let Some(route) = self.views.get_mut(&window_id) else {
                 return;
             };
             clamped_grid_size(&GridSize::new(
@@ -2368,7 +2494,7 @@ impl WinitWindowWrapper {
             ))
         };
         let new_size = self.get_window_size_from_grid(window_id, &grid_size);
-        let window = match self.routes.get(&window_id) {
+        let window = match self.views.get(&window_id) {
             Some(route) => route.window.winit_window.clone(),
             None => return,
         };
@@ -2376,7 +2502,7 @@ impl WinitWindowWrapper {
         let new_size = winit::dpi::PhysicalSize { width: new_size.width, height: new_size.height };
         let _ = window.request_inner_size(new_size);
 
-        if let Some(route) = self.routes.get(&window_id) {
+        if let Some(route) = self.views.get(&window_id) {
             let mut skia_renderer = route.window.skia_renderer.borrow_mut();
             skia_renderer.resize();
         }
@@ -2387,7 +2513,7 @@ impl WinitWindowWrapper {
         // match the real window dimensions.
         let actual_size = window.inner_size();
         if actual_size != new_size {
-            if let Some(route) = self.routes.get_mut(&window_id) {
+            if let Some(route) = self.views.get_mut(&window_id) {
                 route.state.saved_inner_size = actual_size;
                 route.window.last_synced_grid_size = None;
             }
@@ -2401,7 +2527,7 @@ impl WinitWindowWrapper {
         grid_scale: GridScale,
         min: GridSize<u32>,
     ) -> GridSize<u32> {
-        let route = match self.routes.get(&window_id) {
+        let route = match self.views.get(&window_id) {
             Some(route) => route,
             None => return min,
         };
@@ -2429,7 +2555,7 @@ impl WinitWindowWrapper {
             .try_cast()
             .unwrap_or_default();
         let pos = self
-            .routes
+            .views
             .get(&window_id)
             .map(|route| {
                 PixelPos::new(route.state.window_padding.left, route.state.window_padding.top)
@@ -2441,7 +2567,7 @@ impl WinitWindowWrapper {
     }
 
     fn get_content_pixel_rect_from_window(&self, window_id: WindowId) -> PixelRect<f32> {
-        let Some(route) = self.routes.get(&window_id) else {
+        let Some(route) = self.views.get(&window_id) else {
             return PixelRect::new(PixelPos::new(0.0, 0.0), PixelPos::new(0.0, 0.0));
         };
 
@@ -2458,7 +2584,7 @@ impl WinitWindowWrapper {
     }
 
     fn content_pixel_size_from_window(&self, window_id: WindowId) -> PixelSize<u32> {
-        let Some(route) = self.routes.get(&window_id) else {
+        let Some(route) = self.views.get(&window_id) else {
             return PixelSize::new(0, 0);
         };
 
@@ -2475,7 +2601,7 @@ impl WinitWindowWrapper {
     }
     fn update_grid_size_from_window(&mut self, window_id: WindowId) {
         let (grid_scale, neovim_handler, last_synced, saved_inner_size) =
-            match self.routes.get(&window_id) {
+            match self.views.get(&window_id) {
                 Some(route) => {
                     let renderer = route.window.renderer.borrow();
                     (
@@ -2498,7 +2624,7 @@ impl WinitWindowWrapper {
             return;
         }
 
-        if let Some(route) = self.routes.get_mut(&window_id) {
+        if let Some(route) = self.views.get_mut(&window_id) {
             route.state.saved_grid_size = Some(grid_size);
         }
 
@@ -2516,14 +2642,14 @@ impl WinitWindowWrapper {
             &neovim_handler,
         );
 
-        if let Some(route_mut) = self.routes.get_mut(&window_id) {
+        if let Some(route_mut) = self.views.get_mut(&window_id) {
             route_mut.window.last_synced_grid_size = Some(grid_size);
         }
     }
 
     fn update_ime_position(&mut self, window_id: WindowId, force: bool) {
         let (window, grid_scale, position, current_area) = {
-            let route = match self.routes.get(&window_id) {
+            let route = match self.views.get(&window_id) {
                 Some(route) => route,
                 None => return,
             };
@@ -2550,7 +2676,7 @@ impl WinitWindowWrapper {
         let size = dpi::PhysicalSize::new(width, height);
         let area = (position, size);
         if force || current_area != area {
-            if let Some(route) = self.routes.get_mut(&window_id) {
+            if let Some(route) = self.views.get_mut(&window_id) {
                 route.state.ime_area = (position, size);
             }
             window.set_ime_cursor_area(position, size);
@@ -2558,7 +2684,7 @@ impl WinitWindowWrapper {
     }
 
     fn handle_scale_factor_update(&mut self, window_id: WindowId, scale_factor: f64) {
-        let Some(route) = self.routes.get(&window_id) else {
+        let Some(route) = self.views.get(&window_id) else {
             return;
         };
         let mut renderer = route.window.renderer.borrow_mut();
@@ -2579,7 +2705,7 @@ mod transition_tests {
     use crate::bridge::RestartDetails;
     use crate::bridge::SessionTransition;
     use crate::units::GridSize;
-    use crate::window::RouteId;
+    use crate::window::SessionId;
 
     fn request(request_id: u64, transition: SessionTransition) -> TransitionRequest {
         TransitionRequest { request_id, transition, grid_size: GridSize::new(80, 24) }
@@ -2587,8 +2713,8 @@ mod transition_tests {
 
     #[test]
     fn aborted_restart_cannot_run_on_a_later_disconnect() {
-        let route = RouteId::next();
-        let other_route = RouteId::next();
+        let route = SessionId::next();
+        let other_route = SessionId::next();
         let mut pending = PendingTransitions::default();
         let restart = SessionTransition::Restart(RestartDetails {
             listen_addr: "/tmp/restart.sock".to_owned(),

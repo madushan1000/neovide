@@ -44,51 +44,12 @@ impl ProgressBarUpdate {
     }
 }
 
-#[cfg(target_os = "macos")]
-#[derive(Clone, Debug, PartialEq)]
-pub enum ForceClickKind {
-    Text,
-    Url,
-    File,
-}
-
-#[cfg(target_os = "macos")]
-impl From<&str> for ForceClickKind {
-    fn from(value: &str) -> Self {
-        match value {
-            "url" => ForceClickKind::Url,
-            "file" => ForceClickKind::File,
-            _ => ForceClickKind::Text,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum WindowCommand {
     TitleChanged(String),
     SetMouseEnabled(bool),
     ListAvailableFonts,
     FocusWindow,
-    #[cfg(target_os = "macos")]
-    TouchpadPressure {
-        col: i64,
-        row: i64,
-        entity: String,
-        guifont: String,
-        kind: ForceClickKind,
-    },
-    #[cfg(target_os = "macos")]
-    HighlightMatchingPair {
-        grid: u64,
-        row: u64,
-        column: u64,
-        text: Option<String>,
-    },
-    #[cfg(target_os = "macos")]
-    DocumentStateChanged {
-        path: String,
-        modified: bool,
-    },
     Minimize,
     ThemeChanged(Option<Theme>),
     #[cfg(windows)]
@@ -97,26 +58,9 @@ pub enum WindowCommand {
     UnregisterRightClick,
 }
 
-#[cfg(target_os = "macos")]
-#[derive(Clone, Debug, PartialEq)]
-pub enum MacShortcutCommand {
-    TogglePinnedWindow,
-    ShowEditorSwitcher,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum UserEvent {
     DrawCommandBatch(Vec<DrawCommand>),
-    #[cfg(target_os = "macos")]
-    OpenFiles {
-        files: Vec<String>,
-        cwd: Option<String>,
-        caller_cwd: Option<String>,
-        tabs: bool,
-        new_window: bool,
-        neovim_bin: Option<String>,
-        neovim_args: Option<Vec<String>>,
-    },
     WindowCommand(WindowCommand),
     SettingsChanged(SettingsChanged),
     ConfigsChanged(Box<HotReloadConfigs>),
@@ -148,19 +92,16 @@ pub enum UserEvent {
     ShowProgressBar {
         update: ProgressBarUpdate,
     },
-    #[cfg(target_os = "macos")]
-    CreateWindow,
-    #[cfg(target_os = "macos")]
-    ActivateWindow(winit::window::WindowId),
-    #[cfg(target_os = "macos")]
-    MacShortcut(MacShortcutCommand),
+    /// Move the window the cursor is in into a new OS window of the same session.
+    PopoutWindow,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventTarget {
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    Window(winit::window::WindowId),
-    Route(RouteId),
+    View(SessionId),
+    /// A tiling area of the route: the editor draws every grid onto exactly one, so a
+    /// draw batch names the canvas it belongs to rather than the connection.
+    Canvas(u64),
     Focused,
     All,
 }
@@ -170,9 +111,9 @@ pub enum EventTarget {
 /// Registration, redraws, and exit events continue to use it if the route
 /// changes servers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct RouteId(u64);
+pub struct SessionId(u64);
 
-impl RouteId {
+impl SessionId {
     pub fn next() -> Self {
         static NEXT_ROUTE_ID: AtomicU64 = AtomicU64::new(1);
         Self(NEXT_ROUTE_ID.fetch_add(1, Ordering::Relaxed))
@@ -186,13 +127,12 @@ pub struct EventPayload {
 }
 
 impl EventPayload {
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub fn for_window(payload: UserEvent, window_id: winit::window::WindowId) -> Self {
-        Self { payload, target: EventTarget::Window(window_id) }
+    pub fn for_route(payload: UserEvent, session_id: SessionId) -> Self {
+        Self { payload, target: EventTarget::View(session_id) }
     }
 
-    pub fn for_route(payload: UserEvent, route_id: RouteId) -> Self {
-        Self { payload, target: EventTarget::Route(route_id) }
+    pub fn for_canvas(payload: UserEvent, canvas: u64) -> Self {
+        Self { payload, target: EventTarget::Canvas(canvas) }
     }
 
     pub fn all(payload: UserEvent) -> Self { Self { payload, target: EventTarget::All } }
@@ -204,11 +144,6 @@ impl From<Vec<DrawCommand>> for UserEvent {
 
 impl From<WindowCommand> for UserEvent {
     fn from(value: WindowCommand) -> Self { UserEvent::WindowCommand(value) }
-}
-
-#[cfg(target_os = "macos")]
-impl From<MacShortcutCommand> for EventPayload {
-    fn from(value: MacShortcutCommand) -> Self { EventPayload::all(UserEvent::MacShortcut(value)) }
 }
 
 impl From<SettingsChanged> for UserEvent {

@@ -174,9 +174,17 @@ impl OpenGLSkiaRenderer {
 impl SkiaRenderer for OpenGLSkiaRenderer {
     fn window(&self) -> Rc<Window> { Rc::clone(self.window.as_ref().unwrap()) }
 
+    fn make_current(&self) {
+        // Which context is current is process-wide state, shared with the other windows.
+        if let Err(err) = self.context.make_current(&self.window_surface) {
+            log::warn!("Could not make the window's GL context current: {err}");
+        }
+    }
+
     fn flush(&mut self) -> Result<(), FlushError> {
         {
             tracy_gpu_zone!("skia flush");
+            self.make_current();
             self.gr_context.flush_and_submit().map(|_| ())
         }
     }
@@ -185,13 +193,20 @@ impl SkiaRenderer for OpenGLSkiaRenderer {
         {
             tracy_gpu_zone!("swap buffers");
             self.window().pre_present_notify();
+            self.make_current();
             let _ = self.window_surface.swap_buffers(&self.context);
         }
     }
 
-    fn canvas(&mut self) -> &Canvas { self.skia_surface.canvas() }
+    fn canvas(&mut self) -> &Canvas {
+        self.make_current();
+        self.skia_surface.canvas()
+    }
 
     fn resize(&mut self) {
+        // The new surface is created against this window's context, which has to be the
+        // current one.
+        self.make_current();
         self.skia_surface = create_surface(
             &self.config,
             &self.window().inner_size(),

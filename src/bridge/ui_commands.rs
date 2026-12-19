@@ -1,7 +1,7 @@
 //! Sends UI commands to the neovim connection belonging to each route. The
 //! command tasks persist across session switches. Session setup replaces the
 //! neovim handle they read when executing each command. A separate registry
-//! selects a route for callbacks that have no `RouteId`.
+//! selects a route for callbacks that have no `SessionId`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -42,23 +42,23 @@ use crate::profiling::scroll_tick_count;
 use crate::profiling::scroll_to_exec_lua_latency;
 use crate::profiling::tracy_dynamic_zone;
 use crate::utils::handle_wslpaths;
-use crate::window::RouteId;
+use crate::window::SessionId;
 
 // nvim_get_option_info2 reports this when an option
 // was last set through an API client, which is how ui_attach applies ext_messages.
 const SID_API_CLIENT: i64 = -9;
 
-/// Route handlers and the target for callers without a `RouteId`.
+/// View handlers and the target for callers without a `SessionId`.
 /// `start_ui_command_handler` registers each route, including after a switch.
 /// Registration only selects a route when none is active. Window creation and
 /// focus select another route. Removing the active route selects the lowest
-/// surviving `RouteId`, or leaves `active_route` empty when the map is empty.
+/// surviving `SessionId`, or leaves `active_route` empty when the map is empty.
 /// Keeping the map and selection under one lock stops a background attach or
 /// close from redirecting global menu callbacks. The selection is a command
 /// target, not proof that its Neovim channel has finished attaching.
 struct HandlerRegistry<T> {
-    by_route: HashMap<RouteId, T>,
-    active_route: Option<RouteId>,
+    by_route: HashMap<SessionId, T>,
+    active_route: Option<SessionId>,
 }
 
 impl<T> Default for HandlerRegistry<T> {
@@ -66,28 +66,28 @@ impl<T> Default for HandlerRegistry<T> {
 }
 
 impl<T> HandlerRegistry<T> {
-    fn register(&mut self, route_id: RouteId, handler: T) {
-        self.by_route.insert(route_id, handler);
+    fn register(&mut self, session_id: SessionId, handler: T) {
+        self.by_route.insert(session_id, handler);
         if self.active_route.is_none() {
-            self.active_route = Some(route_id);
+            self.active_route = Some(session_id);
         }
     }
 
-    fn activate(&mut self, route_id: RouteId) {
-        if self.by_route.contains_key(&route_id) {
-            self.active_route = Some(route_id);
+    fn activate(&mut self, session_id: SessionId) {
+        if self.by_route.contains_key(&session_id) {
+            self.active_route = Some(session_id);
         }
     }
 
-    fn unregister(&mut self, route_id: RouteId) {
-        self.by_route.remove(&route_id);
-        if self.active_route == Some(route_id) {
+    fn unregister(&mut self, session_id: SessionId) {
+        self.by_route.remove(&session_id);
+        if self.active_route == Some(session_id) {
             self.active_route = self.by_route.keys().min().copied();
         }
     }
 
     fn active(&self) -> Option<&T> {
-        self.active_route.and_then(|route_id| self.by_route.get(&route_id))
+        self.active_route.and_then(|session_id| self.by_route.get(&session_id))
     }
 }
 
@@ -602,7 +602,10 @@ pub enum ParallelCommand {
     SetCurrentWindow {
         window: u64,
     },
-    /// Asks Neovim to evaluate the statusline of each window, and routes the answer back
+    /// Forces a full redraw, which repopulates every view's renderer. A renderer starts
+    /// empty, so a view created after startup has nothing to draw until this happens.
+    RedrawAll,
+    /// Asks Neovim to evaluate the statusline of each window, and views the answer back
     /// into the editor loop as [`RedrawEvent::Statuslines`].
     Statuslines {
         windows: Vec<u64>,
@@ -861,6 +864,7 @@ impl ParallelCommand {
                         }
                     })
             }
+            ParallelCommand::RedrawAll => nvim.command("redraw!").await.context("RedrawAll failed"),
             ParallelCommand::StatuslineClick { window, column, button, modifier } => nvim
                 .call(
                     "nvim_ui_win_statusline_click",
@@ -951,14 +955,14 @@ impl AsRef<str> for UiCommand {
 /// creating a second receiver. Registration happens before `nvim_ui_attach`, so
 /// the active registry entry alone does not mean setup has completed.
 pub fn start_ui_command_handler(
-    route_id: RouteId,
+    session_id: SessionId,
     handler: NeovimHandler,
     nvim: Neovim<NeovimWriter>,
     settings: Arc<Settings>,
     can_support_ime_api: bool,
 ) {
     handler.update_current_neovim(nvim, can_support_ime_api);
-    register_route_handler(route_id, handler.clone());
+    register_route_handler(session_id, handler.clone());
     #[cfg(target_os = "macos")]
     flush_pending_file_drops_when_ready();
     if handler.mark_ui_command_started() {
@@ -1055,16 +1059,16 @@ where T: Into<UiCommand> {
     sender.send(command).expect("The UI command channel has not been initialized");
 }
 
-pub fn register_route_handler(route_id: RouteId, handler: NeovimHandler) {
-    HANDLER_REGISTRY.lock().unwrap().register(route_id, handler);
+pub fn register_route_handler(session_id: SessionId, handler: NeovimHandler) {
+    HANDLER_REGISTRY.lock().unwrap().register(session_id, handler);
 }
 
-pub fn set_active_route_handler(route_id: RouteId) {
-    HANDLER_REGISTRY.lock().unwrap().activate(route_id);
+pub fn set_active_route_handler(session_id: SessionId) {
+    HANDLER_REGISTRY.lock().unwrap().activate(session_id);
 }
 
-pub fn unregister_route_handler(route_id: RouteId) {
-    HANDLER_REGISTRY.lock().unwrap().unregister(route_id);
+pub fn unregister_route_handler(session_id: SessionId) {
+    HANDLER_REGISTRY.lock().unwrap().unregister(session_id);
 }
 
 #[cfg(test)]
@@ -1075,12 +1079,12 @@ mod tests {
     use super::cmdheight_to_restore;
     use super::normalize_file_drop_path;
     use super::parse_statuslines;
-    use crate::window::RouteId;
+    use crate::window::SessionId;
 
     #[test]
     fn background_route_changes_do_not_steal_the_active_handler() {
-        let first = RouteId::next();
-        let second = RouteId::next();
+        let first = SessionId::next();
+        let second = SessionId::next();
         let mut registry = HandlerRegistry::default();
 
         registry.register(first, "first");

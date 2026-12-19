@@ -22,8 +22,6 @@ mod dimensions;
 mod editor;
 mod errors;
 mod frame;
-#[cfg(target_os = "macos")]
-mod ipc;
 mod profiling;
 mod renderer;
 mod running_tracker;
@@ -82,13 +80,9 @@ use winit::event_loop::EventLoopProxy;
 
 use crate::errors::StartupErrorOutput;
 use crate::errors::report_startup_error;
-#[cfg(target_os = "macos")]
-use crate::frame::Frame;
 use crate::settings::Config;
 use crate::settings::Settings;
 use crate::settings::load_last_window_settings;
-#[cfg(target_os = "macos")]
-use crate::utils::resolved_cwd;
 
 const DEFAULT_BACKTRACES_FILE: &str = "neovide_backtraces.log";
 const BACKTRACES_FILE_ENV_VAR: &str = "NEOVIDE_BACKTRACES";
@@ -134,15 +128,6 @@ fn main() -> ExitCode {
         return handle_startup_errors(err, event_loop, settings.clone(), clipboard);
     }
 
-    // Set BgColor by default when using a transparent frame, so the titlebar text gets correct
-    // color.
-    #[cfg(target_os = "macos")]
-    if settings.get::<CmdLineSettings>().frame == Frame::Transparent {
-        let mut window_settings = settings.get::<WindowSettings>();
-        window_settings.theme = window::ThemeSettings::BgColor;
-        settings.set(&window_settings);
-    }
-
     let window_settings = load_last_window_settings().ok();
     let window_size = determine_window_size(window_settings.as_ref(), &settings);
     let grid_size = determine_grid_size(&window_size, window_settings);
@@ -156,15 +141,6 @@ fn main() -> ExitCode {
         clipboard,
         clipboard_handle,
     );
-
-    #[cfg(target_os = "macos")]
-    let _handoff_listener = match ipc::handoff::start_listener(event_loop.create_proxy()) {
-        Ok(listener) => Some(listener),
-        Err(error) => {
-            log::warn!("failed to start handoff listener: {error:#}");
-            None
-        }
-    };
 
     let result = application.run(event_loop);
     match result {
@@ -183,13 +159,6 @@ fn preflight(settings: &Settings) -> Result<()> {
         if let Some(status) = cmd_line::maybe_passthrough_to_neovim(&cmdline_settings)? {
             std::process::exit(cmd_line::exit_status_code(status));
         }
-    }
-
-    #[cfg(target_os = "macos")]
-    match maybe_handoff(settings) {
-        HandoffOutcome::Continue => {}
-        HandoffOutcome::Exit => std::process::exit(0),
-        HandoffOutcome::Error(error) => return Err(anyhow::anyhow!(error)),
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -296,49 +265,6 @@ fn setup(
     }));
 
     Ok(())
-}
-
-#[cfg(target_os = "macos")]
-enum HandoffOutcome {
-    Continue,
-    Exit,
-    Error(String),
-}
-
-#[cfg(target_os = "macos")]
-fn maybe_handoff(settings: &Settings) -> HandoffOutcome {
-    let cmdline_settings = settings.get::<CmdLineSettings>();
-    if !cmdline_settings.reuse_instance
-        || cmdline_settings.server.is_some()
-        || (cmdline_settings.files_to_open.is_empty() && !cmdline_settings.new_window)
-    {
-        return HandoffOutcome::Continue;
-    }
-
-    let CmdLineSettings { files_to_open, tabs, new_window, neovim_bin, neovim_args, .. } =
-        cmdline_settings;
-
-    let request = ipc::handoff::HandoffRequest {
-        version: BUILD_VERSION.to_owned(),
-        files_to_open,
-        cwd: resolved_cwd(cmd_line::argv_chdir().as_deref()),
-        caller_cwd: resolved_cwd(None),
-        tabs,
-        new_window,
-        neovim_bin,
-        neovim_args: (!neovim_args.is_empty()).then_some(neovim_args),
-    };
-
-    match ipc::handoff::try_handoff(&request) {
-        ipc::handoff::HandoffResult::Accepted => HandoffOutcome::Exit,
-        ipc::handoff::HandoffResult::NoListener => HandoffOutcome::Continue,
-        ipc::handoff::HandoffResult::Rejected(error) => {
-            HandoffOutcome::Error(format!("reuse-instance request was rejected: {error}"))
-        }
-        ipc::handoff::HandoffResult::Failed(error) => {
-            HandoffOutcome::Error(format!("reuse-instance request failed: {error}"))
-        }
-    }
 }
 
 #[cfg(not(test))]
