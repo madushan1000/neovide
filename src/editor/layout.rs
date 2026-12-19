@@ -174,6 +174,33 @@ impl Layout {
         }
     }
 
+    /// Adds a window that arrives from another canvas.
+    ///
+    /// [`Layout::upsert`] only refreshes a window the tree already holds, because a window
+    /// Neovim announces before its `win_split` must not be placed twice. A canvas that
+    /// takes back the windows of another one has no `win_split` to rely on, so the window
+    /// is given a share of the last one instead of being dropped.
+    /// @return whether the window is now in the tree
+    pub fn adopt(&mut self, window: u64, grid: u64) -> bool {
+        let leaf = Leaf { window, grid, size: Size::default() };
+        match self.root.as_mut() {
+            None => {
+                self.root = Some(Node::Leaf(leaf));
+                true
+            }
+            Some(root) => {
+                if upsert_in(root, window, grid) {
+                    return true;
+                }
+                let Some(from) = last_window(root) else {
+                    return false;
+                };
+                let separator = self.chrome.separator;
+                split_in(root, from, leaf, Edge::Right, separator)
+            }
+        }
+    }
+
     /// Divides `from`'s area, putting a new window on `edge` of it.
     ///
     /// When `from` already sits in a split on the same axis, the new window is inserted
@@ -655,6 +682,14 @@ fn upsert_in(node: &mut Node, window: u64, grid: u64) -> bool {
     }
 }
 
+/// The rightmost window of a subtree: the one an arriving window joins.
+fn last_window(node: &Node) -> Option<u64> {
+    match node {
+        Node::Leaf(leaf) => Some(leaf.window),
+        Node::Split(split) => split.children.last().and_then(last_window),
+    }
+}
+
 fn split_in(node: &mut Node, from: u64, leaf: Leaf, edge: Edge, separator: u64) -> bool {
     let axis = edge.axis();
     match node {
@@ -990,6 +1025,29 @@ mod tests {
         assert!(layout.upsert(1, 2));
 
         assert_eq!((0, 0, 80, 24), rect(&layout, CANVAS, 2));
+    }
+
+    #[test]
+    fn adopting_a_second_window_gives_it_a_share_of_the_last_one() {
+        let mut layout = Layout::new();
+        layout.upsert(1, 2);
+
+        assert!(layout.adopt(2, 4));
+
+        // Two windows that were each alone on their canvas now share this one.
+        assert_eq!((0, 0, 40, 24), rect(&layout, CANVAS, 2));
+        assert_eq!((40, 0, 40, 24), rect(&layout, CANVAS, 4));
+    }
+
+    #[test]
+    fn adopting_a_window_the_tree_holds_only_refreshes_its_grid() {
+        let mut layout = Layout::new();
+        layout.upsert(1, 2);
+
+        assert!(layout.adopt(1, 6));
+
+        assert_eq!(layout.leaves().len(), 1);
+        assert_eq!(layout.leaves()[0].grid, 6);
     }
 
     #[test]

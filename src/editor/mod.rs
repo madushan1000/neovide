@@ -389,6 +389,9 @@ pub struct Editor {
     separator_fill: String,
     /// How many separator strips are currently drawn, per canvas.
     separator_strips: HashMap<u64, usize>,
+    /// Strips whose cells were painted blank in the last batch, with the canvas each was
+    /// drawn on: the window itself can be closed a batch later without losing the clear.
+    chrome_closing: Vec<(u64, u64)>,
     /// A drag in progress on a separator, and the size it started from.
     gutter_drag: Option<GutterDragState>,
     /// Style ids this client handed out, so the same colours reuse one id.
@@ -483,6 +486,7 @@ impl Editor {
             separator_style: StatuslineStyle::default(),
             separator_fill: "│".to_string(),
             separator_strips: HashMap::new(),
+            chrome_closing: Vec::new(),
             gutter_drag: None,
             chrome_styles: HashMap::new(),
             next_chrome_style: 0,
@@ -670,6 +674,9 @@ impl Editor {
 
                 if let Some(batch) = self.draw_command_batcher.finish_batch() {
                     self.send_draw_batch(batch);
+                    // A strip retired in this batch was cleared by it: the window that drew
+                    // those pixels can be closed now, a batch later than the clear.
+                    self.close_retired_strips();
                 }
 
                 #[cfg(target_os = "macos")]
@@ -922,8 +929,12 @@ impl Editor {
             } => {
                 tracy_zone!("EditorCommandLineShow");
                 // Starting a command is the boundary Neovim leaves to the client: the
-                // messages on screen belong to the last one.
-                self.dismiss_messages();
+                // messages on screen belong to the last one. A prompt is the exception:
+                // the question is the message on screen, and the line under it only holds
+                // the buttons.
+                if !first_character.is_empty() {
+                    self.dismiss_messages();
+                }
                 self.finish_startup_capture_on_prompt();
                 trace!(
                     "cmdline show: firstc={first_character:?} prompt={prompt:?} indent={indent} \
@@ -1082,6 +1093,7 @@ impl Editor {
     }
 
     fn resize_window(&mut self, grid: u64, width: u64, height: u64) {
+        trace!("grid resize grid={grid} {width}x{height}");
         if let Some(window) = self.windows.get_mut(&grid) {
             window.resize(&mut self.draw_command_batcher, (width, height));
             if let Some(anchor_info) = &window.anchor_info {
@@ -1279,7 +1291,7 @@ impl Editor {
             from,
             vec![DrawCommand::Window { grid_id: grid, command: WindowDrawCommand::Close }],
         );
-        let moved = self.canvas_mut(canvas).layout.upsert(window, grid);
+        let moved = self.canvas_mut(canvas).layout.adopt(window, grid);
         if !moved {
             return false;
         }
@@ -1318,7 +1330,7 @@ impl Editor {
                     if let Some(source) = self.canvases.get_mut(&from) {
                         source.layout.remove(grid);
                     }
-                    self.canvas_mut(into).layout.upsert(window, grid);
+                    self.canvas_mut(into).layout.adopt(window, grid);
                     self.canvas_of_grid.insert(grid, into);
                 }
                 self.canvases.remove(&from);
@@ -1652,6 +1664,11 @@ impl Editor {
             }
         }
 
+        trace!(
+            "footer canvas {id} rect {rect:?} cells {} drawn {}",
+            cells.len(),
+            row.is_some() || showcmd.is_some()
+        );
         if row.is_some() || showcmd.is_some() {
             self.cmdline_drawn.insert(id);
         } else {
@@ -1717,6 +1734,7 @@ impl Editor {
         let height = (lines.len() as u64).min(bottom);
         let rect =
             GridRect::from_origin_and_size((0, bottom - height).into(), (width, height).into());
+        trace!("messages canvas {id} rect {rect:?} lines {}", lines.len());
         self.set_chrome_position(id, grid, rect);
 
         let band = self.message_style_id(0);
@@ -1941,17 +1959,49 @@ impl Editor {
     }
 
     /// Takes a strip this client drew off the screen and out of the batch routing.
+    ///
+    /// The cells are painted blank here and the strip itself is closed one batch later:
+    /// closing alone leaves the pixels, because nothing below the strip repaints them —
+    /// Neovim never drew there. Clearing and closing cannot travel in the same batch,
+    /// for the reason the footer's clear and close do not.
     fn close_chrome_strip(&mut self, grid: u64) {
-        // The strip is cleared on the canvas it was drawn on, which is not necessarily the
-        // one it would be routed to now.
+        let Some(mut strip) = self.windows.remove(&grid) else {
+            self.canvas_of_grid.remove(&grid);
+            self.chrome_canvas.remove(&grid);
+            return;
+        };
+        let width = strip.get_width();
+        let height = strip.get_height();
+        if width > 0 && height > 0 {
+            let blank =
+                GridLineCell { text: " ".to_string(), highlight_id: Some(0), repeat: Some(width) };
+            for row in 0..height {
+                strip.draw_grid_line(
+                    &mut self.draw_command_batcher,
+                    row,
+                    0,
+                    vec![blank.clone()],
+                    &self.defined_styles,
+                );
+            }
+        }
+        // The pixels are cleared on the canvas the strip was drawn on, which is not
+        // necessarily the one it would be routed to now.
         if let Some(canvas) = self.chrome_canvas.remove(&grid) {
+            trace!("retiring chrome strip grid={grid} canvas={canvas}");
+            self.chrome_closing.push((grid, canvas));
+        }
+        self.canvas_of_grid.remove(&grid);
+    }
+
+    /// Closes the strips whose cells were painted blank in the batch before.
+    fn close_retired_strips(&mut self) {
+        for (grid, canvas) in std::mem::take(&mut self.chrome_closing) {
             self.send_canvas_batch(
                 canvas,
                 vec![DrawCommand::Window { grid_id: grid, command: WindowDrawCommand::Close }],
             );
         }
-        self.canvas_of_grid.remove(&grid);
-        self.windows.remove(&grid);
     }
 
     fn set_window_position(&mut self, grid: u64, layout: TiledWindowLayout) {

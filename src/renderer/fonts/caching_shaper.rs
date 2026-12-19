@@ -195,6 +195,18 @@ impl CachingShaper {
         }
     }
 
+    /// Adopt the font state of another shaper.
+    ///
+    /// Fonts reach a shaper through the draw stream, so a shaper created after
+    /// `guifont` was reported has no font families at all and shapes with the
+    /// fallback face, whose cells do not measure like the session's.
+    pub fn inherit_font(&mut self, source: &CachingShaper) {
+        debug!("Inheriting font: {:?}", source.options);
+        self.options = source.options.clone();
+        self.linespace = source.linespace;
+        self.reset_font_loader();
+    }
+
     fn reset_font_loader(&mut self) {
         tracy_zone!("reset_font_loader");
         self.font_info = None;
@@ -203,6 +215,10 @@ impl CachingShaper {
         self.font_loader = FontLoader::new(font_size);
         let (_, font_width) = self.info();
         info!("Reset Font Loader: font_size: {font_size:.2}px, font_width: {font_width:.2}px");
+        trace!(
+            "shaper state: scale {:.2} linespace {} fonts {:?}",
+            self.scale_factor, self.linespace, self.options.normal
+        );
 
         self.blob_cache.clear();
     }

@@ -103,6 +103,13 @@ impl GridRenderer {
         self.update_font_dimensions();
     }
 
+    /// Start from the font another renderer draws with, so both measure their
+    /// cells the same way.
+    pub fn inherit_font(&mut self, source: &GridRenderer) {
+        self.shaper.inherit_font(&source.shaper);
+        self.update_font_dimensions();
+    }
+
     pub fn handle_box_drawing_update(&mut self, settings: BoxDrawingSettings) {
         self.box_char_renderer.update_settings(settings);
     }

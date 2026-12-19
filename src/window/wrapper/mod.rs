@@ -1344,6 +1344,12 @@ impl WinitWindowWrapper {
             let mut renderer_ref = renderer.borrow_mut();
             renderer_ref.sync_scale_factor();
             renderer_ref.handle_os_scale_factor_change(scale_factor);
+            if !first_view {
+                // The font was reported before this renderer existed, and only the draw
+                // stream carries it, so start from the session's rather than from none.
+                let session_renderer = session.renderer.borrow();
+                renderer_ref.inherit_font(&session_renderer);
+            }
         }
 
         let mut pending_initial_window_size = None;
@@ -1528,8 +1534,14 @@ impl WinitWindowWrapper {
     /// Tells the editor how much grid space `canvas` has, as `window_id` shows it.
     ///
     /// A canvas other than the base grid's has no size of Neovim's: it is the cells that fit
-    /// in the OS window, which are the view's to measure and the editor's to tile.
+    /// in the OS window, which are the view's to measure and the editor's to tile. The base
+    /// grid's canvas is Neovim's to size — it reports it with `Resize` — and measuring it
+    /// here would disagree by a row whenever the two round differently, which puts the
+    /// layout on rows Neovim never draws.
     fn report_canvas_size(&self, canvas: u64, window_id: WindowId) {
+        if canvas == DEFAULT_CANVAS {
+            return;
+        }
         let Some(session) = self.session.as_ref() else {
             return;
         };
@@ -1538,6 +1550,12 @@ impl WinitWindowWrapper {
         };
         let grid_scale = route.window.renderer.borrow().grid_renderer.grid_scale;
         let grid_size = self.get_grid_size_from_window(window_id, grid_scale, MIN_GRID_SIZE);
+        log::trace!(
+            "canvas {canvas} on {window_id:?}: {grid_size:?} inner {:?} cell {}x{}",
+            route.state.saved_inner_size,
+            grid_scale.width(),
+            grid_scale.height()
+        );
         session.commands.send(EditorCommand::SetCanvasSize {
             canvas,
             size: crate::editor::Size::new(grid_size.width as u64, grid_size.height as u64),
@@ -2635,15 +2653,22 @@ impl WinitWindowWrapper {
         }
 
         let base = self.shows_base_canvas(window_id);
+        let canvas = self.views.get(&window_id).map(|route| route.canvas);
         if let Some(route) = self.views.get_mut(&window_id) {
             route.state.saved_grid_size = Some(grid_size);
             if !base {
-                // Recorded so the size is not re-measured every frame, and left unsent:
-                // this view's canvas is the editor's to tile, not Neovim's to resize.
+                // Recorded so the size is not re-measured every frame: this view's canvas
+                // is the editor's to tile, not Neovim's to resize.
                 route.window.last_synced_grid_size = Some(grid_size);
             }
         }
         if !base {
+            if let Some(canvas) = canvas {
+                // The room changed without the OS window changing, because the cells did:
+                // a font or linespace update. The editor tiles this canvas, so it has to
+                // hear the new size or it keeps drawing the rows it had.
+                self.report_canvas_size(canvas, window_id);
+            }
             return;
         }
 

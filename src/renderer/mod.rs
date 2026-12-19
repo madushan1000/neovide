@@ -616,6 +616,15 @@ impl Renderer {
             .handle_scale_factor_update(self.os_scale_factor * self.user_scale_factor);
     }
 
+    /// Start from the font another renderer draws with.
+    ///
+    /// A renderer only learns the font when the draw stream reports it, so one
+    /// created after that report has no font at all: it would measure its cells
+    /// with the fallback face instead of the font the session draws with.
+    pub fn inherit_font(&mut self, source: &Renderer) {
+        self.grid_renderer.inherit_font(&source.grid_renderer);
+    }
+
     pub fn prepare_lines(&mut self, force: bool) {
         let opacity = self.settings.get::<WindowSettings>().opacity;
         self.rendered_windows
@@ -1283,5 +1292,28 @@ mod tests {
         style.blend = 20;
         renderer.grid_renderer.default_style = Arc::new(style);
         assert!(renderer.default_background_alpha() < 255);
+    }
+
+    /// The font only reaches a renderer through the draw stream, so a renderer
+    /// that starts after the report has to take the session's font from it, or
+    /// its cells would measure differently.
+    #[test]
+    fn an_inherited_font_measures_cells_like_the_renderer_it_came_from() {
+        let mut session = create_renderer();
+        session.grid_renderer.update_font("DejaVu Sans Mono,monospace");
+        session.grid_renderer.update_linespace(6.0);
+        let mut view = create_renderer();
+        let cell_before_inheriting =
+            (view.grid_renderer.grid_scale.width(), view.grid_renderer.grid_scale.height());
+
+        view.inherit_font(&session);
+
+        let session_scale = session.grid_renderer.grid_scale;
+        let view_scale = view.grid_renderer.grid_scale;
+        assert_eq!(
+            (view_scale.width(), view_scale.height()),
+            (session_scale.width(), session_scale.height())
+        );
+        assert_ne!((view_scale.width(), view_scale.height()), cell_before_inheriting);
     }
 }
