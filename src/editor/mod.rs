@@ -1,8 +1,10 @@
+mod cmdline;
 mod cursor;
 mod draw_command_batcher;
 mod grid;
 mod intro;
 mod layout;
+mod messages;
 #[cfg(target_os = "macos")]
 mod scrollbar;
 mod style;
@@ -15,6 +17,7 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+use cmdline::Cmdline;
 pub use cursor::Cursor;
 pub use cursor::CursorMode;
 pub use cursor::CursorShape;
@@ -29,6 +32,7 @@ use log::debug;
 use log::error;
 use log::trace;
 use log::warn;
+use messages::Messages;
 #[cfg(target_os = "macos")]
 pub use scrollbar::ScrollbarGrid;
 #[cfg(target_os = "macos")]
@@ -193,6 +197,21 @@ const CHROME_STYLE_BASE: u64 = 1_000_000_000;
 /// Grid ids for separator strips: they belong to no window, so they get their own range.
 const SEPARATOR_GRID_BASE: u64 = 2_000_000;
 
+/// The grid the command line is drawn in. There is only ever one, in the row the tree
+/// keeps at the bottom of the canvas.
+const CMDLINE_GRID_ID: u64 = 3_000_000;
+
+/// The grid messages are drawn in: a band over the bottom of the canvas, above the
+/// command line. Only one is needed; messages stack within it.
+const MESSAGE_GRID_ID: u64 = 4_000_000;
+
+/// How many rows messages may take over the layout.
+///
+/// Neovim keeps its message area a couple of rows tall and lets older messages scroll
+/// off; a client-owned layout has no such area, so the cap is what keeps a wall of
+/// messages from hiding the buffer.
+const MESSAGE_ROWS: u64 = 8;
+
 /// How often `Flush` may ask for fresh statuslines.
 ///
 /// The statusline is drawn here, so Neovim never redraws it and never says it changed.
@@ -247,6 +266,24 @@ pub struct Editor {
     /// stays quiet in the trace log. `win_pos` arrives for every window on every redraw
     /// and each one re-applies the tree.
     applied_rects: Option<HashMap<u64, GridRect<u64>>>,
+    /// The command line, when Neovim is showing one (`ext_cmdline`).
+    cmdline: Option<Cmdline>,
+    /// Whether the footer strip is currently drawn.
+    cmdline_drawn: bool,
+    /// Whether the empty strip still has to be closed: the clear and the close cannot
+    /// travel in the same batch without the renderer dropping the clear.
+    cmdline_closing: bool,
+    /// Style ids for the cursor cell of the command line, per attribute it sits on.
+    caret_styles: HashMap<Option<u64>, u64>,
+    /// Messages Neovim has shown (`ext_messages`), newest last.
+    messages: Messages,
+    /// `'showcmd'` text, which Neovim sends instead of drawing it.
+    showcmd: Option<StyledContent>,
+    /// The colours Neovim calls default, so a strip can paint an opaque base under text
+    /// whose own attribute only sets the foreground.
+    default_colors: Colors,
+    /// Style ids for message cells, per attribute they are drawn with.
+    message_styles: HashMap<u64, u64>,
     /// Grid the cursor is in, which is where a focus move starts from.
     current_grid: Option<u64>,
     /// Cursor cell within that grid, used to pick between windows on the same edge.
@@ -310,6 +347,14 @@ impl Editor {
             statusline_strips: HashSet::new(),
             statuslines_requested: None,
             applied_rects: None,
+            cmdline: None,
+            cmdline_drawn: false,
+            cmdline_closing: false,
+            caret_styles: HashMap::new(),
+            messages: Messages::default(),
+            showcmd: None,
+            default_colors: Colors::new(None, None, None),
+            message_styles: HashMap::new(),
             current_grid: None,
             current_cell: (0, 0),
             cursor: Cursor::new(),
@@ -423,6 +468,11 @@ impl Editor {
                 self.send_cursor_info();
                 self.advance_startup_capture_on_flush();
                 self.refresh_statuslines();
+                if self.cmdline_closing {
+                    // The footer strip was cleared in the last batch and can be closed in
+                    // this one, which is a batch later than the clear.
+                    self.draw_footer();
+                }
 
                 #[cfg(target_os = "macos")]
                 {
@@ -454,6 +504,8 @@ impl Editor {
             }
             RedrawEvent::DefaultColorsSet { colors } => {
                 tracy_zone!("EditorDefaultColorsSet");
+                self.default_colors = colors.clone();
+                self.message_styles.clear();
                 self.send_window_command(WindowCommand::ThemeChanged(window_theme_for_background(
                     colors.background,
                 )));
@@ -478,6 +530,12 @@ impl Editor {
             RedrawEvent::CursorGoto { grid, column: left, row: top } => {
                 tracy_zone!("EditorCursorGoto");
                 self.set_cursor_position(grid, left, top);
+            }
+            RedrawEvent::Input => {
+                // The user did something. Neovim only closes a message area when it redraws
+                // the screen, which it may not do for a key that changes nothing (`j` at
+                // the end of a buffer), so the client retires its own band here.
+                self.dismiss_messages();
             }
             RedrawEvent::Resize { grid, width, height } => {
                 tracy_zone!("EditorResize");
@@ -634,15 +692,100 @@ impl Editor {
             }
             RedrawEvent::MessageShow { kind, content, replace_last, append } => {
                 tracy_zone!("EditorMessageShow");
-                self.handle_startup_message(kind, content, replace_last, append);
+                if self.ext_windows {
+                    trace!(
+                        "msg_show kind={kind:?} replace_last={replace_last} append={append} content={content:?}"
+                    );
+                    self.messages.show(kind, content, replace_last, append);
+                    self.draw_messages();
+                } else {
+                    self.handle_startup_message(kind, content, replace_last, append);
+                }
             }
-            RedrawEvent::CommandLineShow { .. } | RedrawEvent::CommandLineBlockShow { .. } => {
+            RedrawEvent::MessageShowCommand { content } => {
+                tracy_zone!("EditorMessageShowCommand");
+                if self.ext_windows {
+                    // Neovim sends an empty content to clear it.
+                    self.showcmd = if content.is_empty() { None } else { Some(content) };
+                    self.draw_footer();
+                }
+            }
+            RedrawEvent::MessageShowMode { .. } | RedrawEvent::MessageRuler { .. } => {
+                tracy_zone!("EditorMessageShowMode");
+                // The statusline strips already show the mode and the position, so drawing
+                // these would put the same information on screen twice.
+            }
+            RedrawEvent::MessageHistoryShow { .. } => {
+                tracy_zone!("EditorMessageHistory");
+                // A pager for `:messages`. Until there is one, the band shows the tail of
+                // whatever Neovim wanted the user to read, which is what a hit-enter
+                // prompt needs anyway.
+            }
+            RedrawEvent::CommandLineShow {
+                content,
+                position,
+                first_character,
+                prompt,
+                indent,
+                level,
+                prompt_attribute,
+                ..
+            } => {
+                tracy_zone!("EditorCommandLineShow");
+                // Starting a command is the boundary Neovim leaves to the client: the
+                // messages on screen belong to the last one.
+                self.dismiss_messages();
+                self.finish_startup_capture_on_prompt();
+                trace!(
+                    "cmdline show: firstc={first_character:?} prompt={prompt:?} indent={indent} \
+                     pos={position} level={level} content={content:?}"
+                );
+                self.cmdline = Some(Cmdline::show(
+                    &content,
+                    position,
+                    &first_character,
+                    &prompt,
+                    prompt_attribute,
+                    indent,
+                ));
+                // Neovim does not place the cursor on a command line it does not draw, so
+                // the buffer's block would sit in the text while the user types.
+                self.cursor.enabled = false;
+                self.draw_footer();
+            }
+            RedrawEvent::CommandLinePosition { position, .. } => {
+                tracy_zone!("EditorCommandLinePosition");
+                if let Some(cmdline) = self.cmdline.as_mut() {
+                    cmdline.set_cursor(position);
+                    self.draw_footer();
+                }
+            }
+            RedrawEvent::CommandLineSpecialCharacter { character, .. } => {
+                tracy_zone!("EditorCommandLineSpecialCharacter");
+                if let Some(cmdline) = self.cmdline.as_mut() {
+                    cmdline.set_special(character.chars().next());
+                    self.draw_footer();
+                }
+            }
+            RedrawEvent::CommandLineHide => {
+                tracy_zone!("EditorCommandLineHide");
+                self.cmdline = None;
+                self.cursor.enabled = true;
+                self.draw_footer();
+            }
+            RedrawEvent::CommandLineBlockShow { .. } => {
                 tracy_zone!("EditorCommandLineShow");
                 self.finish_startup_capture_on_prompt();
             }
             RedrawEvent::MessageClear => {
                 tracy_zone!("EditorMessageClear");
-                self.clear_startup_messages();
+                if self.ext_windows {
+                    trace!("msg_clear");
+                    self.messages.clear();
+                    self.draw_messages();
+                } else {
+                    self.clear_startup_messages();
+                }
             }
             RedrawEvent::NeovimSessionStarted => {
                 tracy_zone!("EditorNeovimSessionStarted");
@@ -927,10 +1070,13 @@ impl Editor {
             }
         }
 
-        // The strips hang off the same rectangles, so they are refreshed whenever the
-        // layout is: the text is asked for, the band is drawn from what is cached.
-        self.request_statuslines();
+        // The strips hang off the same rectangles, so they are redrawn whenever the layout
+        // is. The text comes from the cache: asking Neovim here would be an RPC per layout
+        // pass, and every RPC can dirty the screen, which is a loop rather than a refresh
+        // (`refresh_statuslines` throttles it, from `Flush`).
+        self.refresh_statuslines();
         self.draw_statuslines();
+        self.draw_footer();
     }
 
     /// Asks Neovim for the statuslines of the current windows, unless they were just
@@ -1053,6 +1199,230 @@ impl Editor {
         self.statusline_strips = drawn;
         self.statuslines.retain(|window, _| self.layout.holds(*window));
         self.draw_separators();
+    }
+
+    /// Draws the footer row: the command line on the left, `'showcmd'` on the right.
+    ///
+    /// Neovim sends both and draws neither: `'cmdheight'` is 0 while `ext_cmdline` is on.
+    /// When there is nothing to show, the strip is cleared and then closed — the row
+    /// belongs to no window, so nothing else would repaint it.
+    fn draw_footer(&mut self) {
+        if !self.ext_windows {
+            return;
+        }
+        let canvas = self.layout_canvas();
+        if canvas.width == 0 || canvas.height == 0 {
+            return;
+        }
+
+        if self.cmdline_closing {
+            // The clear went out in the previous batch; the strip itself can go now.
+            if let Some(strip) = self.windows.remove(&CMDLINE_GRID_ID) {
+                strip.close(&mut self.draw_command_batcher);
+            }
+            self.cmdline_drawn = false;
+            self.cmdline_closing = false;
+        }
+
+        let width = canvas.width;
+        let row = self.cmdline.as_ref().map(|cmdline| cmdline.row(width as usize));
+        // `'showcmd'` sits at the right end of the row, and only ever alongside no command
+        // line: Neovim shows it in normal mode, where the line is not open.
+        let showcmd = match (self.cmdline.is_some(), self.showcmd.clone()) {
+            (false, Some(content)) => Some(content),
+            _ => None,
+        };
+        if row.is_none() && showcmd.is_none() && !self.cmdline_drawn {
+            return;
+        }
+
+        let mut cells: Vec<GridLineCell> = row
+            .iter()
+            .flat_map(|row| &row.cells)
+            .map(|(attribute, character)| GridLineCell {
+                text: character.to_string(),
+                // `None` would inherit the previous cell's style, which would run the
+                // cursor's reversed style along the rest of the line: 0 is "default".
+                highlight_id: Some(attribute.unwrap_or(0)),
+                repeat: None,
+            })
+            .collect();
+        // Padded one cell at a time: the cursor may sit on the cell after the text, and a
+        // repeated cell carries one style for all its copies, so marking it as the cursor
+        // would reverse the rest of the row.
+        cells.resize_with(width as usize, || GridLineCell {
+            text: " ".to_string(),
+            highlight_id: Some(0),
+            repeat: None,
+        });
+        cells.truncate(width as usize);
+
+        if let Some(caret) =
+            row.as_ref().map(|row| row.caret).filter(|caret| (*caret as u64) < width)
+        {
+            let attribute = row.as_ref().and_then(|row| row.cells.get(caret)).and_then(|(a, _)| *a);
+            let style = self.caret_style_id(attribute);
+            cells[caret].highlight_id = Some(style);
+        }
+
+        if let Some(showcmd) = &showcmd {
+            let run = styled_cells(showcmd);
+            let start = (width as usize).saturating_sub(run.len());
+            for (index, cell) in run.into_iter().enumerate() {
+                if let Some(slot) = cells.get_mut(start + index) {
+                    *slot = cell;
+                }
+            }
+        }
+
+        let rect =
+            GridRect::from_origin_and_size((0, canvas.height).into(), (width, CMDLINE_ROWS).into());
+        self.set_chrome_position(CMDLINE_GRID_ID, rect);
+        if let Some(strip) = self.windows.get_mut(&CMDLINE_GRID_ID) {
+            for line in 0..CMDLINE_ROWS {
+                strip.draw_grid_line(
+                    &mut self.draw_command_batcher,
+                    line,
+                    0,
+                    cells.clone(),
+                    &self.defined_styles,
+                );
+            }
+        }
+
+        if row.is_some() || showcmd.is_some() {
+            self.cmdline_drawn = true;
+        } else {
+            // Cleared: one pass later the strip is closed, so the clear is not dropped
+            // along with the window it was drawn into.
+            self.cmdline_closing = true;
+        }
+    }
+
+    /// Takes the message band away, because the user has moved on.
+    ///
+    /// Neovim only sends `msg_clear` when the whole screen is cleared, so the lifetime of a
+    /// message is the client's to decide. A message stays until the next input, which is
+    /// what a terminal does with its message row.
+    fn dismiss_messages(&mut self) {
+        if !self.ext_windows || self.messages.is_empty() {
+            return;
+        }
+        self.messages.clear();
+        self.draw_messages();
+    }
+
+    /// Draws the messages Neovim sent, as a band over the bottom of the layout.
+    ///
+    /// With `ext_messages` there is no message area to draw into: the lines arrive as
+    /// events and the client places them. They cover the bottom rows of the canvas, the
+    /// way a message area would, and stop above the footer row so the command line stays
+    /// readable. The rows below the band are windows, which repaint themselves, so a
+    /// band that shrinks leaves nothing behind.
+    fn draw_messages(&mut self) {
+        if !self.ext_windows {
+            return;
+        }
+        let canvas = self.layout_canvas();
+        if canvas.width == 0 || canvas.height == 0 {
+            return;
+        }
+
+        if self.messages.is_empty() {
+            if let Some(strip) = self.windows.remove(&MESSAGE_GRID_ID) {
+                strip.close(&mut self.draw_command_batcher);
+            }
+            return;
+        }
+
+        let rows = MESSAGE_ROWS.min(canvas.height) as usize;
+        let lines: Vec<StyledContent> = self.messages.visible(rows).into_iter().cloned().collect();
+
+        let width = canvas.width;
+        // The last row of the layout is the statusline of the bottom window, and the row
+        // after it the footer: a message band sits above both, so what the client draws
+        // as chrome stays where it is. Neovim's own message area would overwrite them.
+        let bottom = canvas.height.saturating_sub(1).max(1);
+        let height = (lines.len() as u64).min(bottom);
+        let rect =
+            GridRect::from_origin_and_size((0, bottom - height).into(), (width, height).into());
+        self.set_chrome_position(MESSAGE_GRID_ID, rect);
+
+        let band = self.message_style_id(0);
+        for (row, line) in lines.iter().enumerate() {
+            let mut cells: Vec<GridLineCell> = line
+                .iter()
+                .flat_map(|(attribute, text)| {
+                    let style = self.message_style_id(*attribute);
+                    text.chars().map(move |character| GridLineCell {
+                        text: character.to_string(),
+                        highlight_id: Some(style),
+                        repeat: None,
+                    })
+                })
+                .collect();
+            cells.truncate(width as usize);
+            // Every cell carries a style: `None` would inherit the previous one.
+            cells.resize_with(width as usize, || GridLineCell {
+                text: " ".to_string(),
+                highlight_id: Some(band),
+                repeat: None,
+            });
+            if let Some(strip) = self.windows.get_mut(&MESSAGE_GRID_ID) {
+                strip.draw_grid_line(
+                    &mut self.draw_command_batcher,
+                    row as u64,
+                    0,
+                    cells,
+                    &self.defined_styles,
+                );
+            }
+        }
+    }
+
+    /// Style id for a message cell drawn with Neovim's `attribute`.
+    ///
+    /// Message attributes usually set only a foreground (`ErrorMsg`, `WarningMsg`), and a
+    /// cell whose attribute has no background is drawn transparent — over a client-owned
+    /// layout that means the buffer shows through the message. The default background is
+    /// filled in so the band reads as a band.
+    fn message_style_id(&mut self, attribute: u64) -> u64 {
+        if let Some(id) = self.message_styles.get(&attribute) {
+            return *id;
+        }
+        let mut style = match self.defined_styles.get(&attribute) {
+            Some(style) => (**style).clone(),
+            None => Style::new(self.default_colors.clone()),
+        };
+        if style.colors.background.is_none() {
+            style.colors.background = self.default_colors.background;
+        }
+        if style.colors.foreground.is_none() {
+            style.colors.foreground = self.default_colors.foreground;
+        }
+        let id = CHROME_STYLE_BASE + self.next_chrome_style;
+        self.next_chrome_style += 1;
+        self.defined_styles.insert(id, Arc::new(style));
+        self.message_styles.insert(attribute, id);
+        id
+    }
+
+    /// Style id for the cell under the command line's cursor: the attribute it sits on,
+    /// reversed, so the caret reads as a block the way a terminal cursor would.
+    fn caret_style_id(&mut self, attribute: Option<u64>) -> u64 {
+        if let Some(id) = self.caret_styles.get(&attribute) {
+            return *id;
+        }
+        let mut style = match attribute.and_then(|attribute| self.defined_styles.get(&attribute)) {
+            Some(style) => (**style).clone(),
+            None => style_from(StatuslineStyle::default()),
+        };
+        style.reverse = true;
+        let id = CHROME_STYLE_BASE + self.next_chrome_style;
+        self.next_chrome_style += 1;
+        self.defined_styles.insert(id, Arc::new(style));
+        self.caret_styles.insert(attribute, id);
+        id
     }
 
     /// Fills the cells kept between side-by-side panes with the vertical separator.
@@ -1847,6 +2217,10 @@ impl Editor {
     fn set_ui_ready(&mut self) {
         if !self.ui_ready {
             self.ui_ready = true;
+            // The capture still decides when the window is shown (`UIReady`), even when
+            // there is nothing to capture: a client that owns the chrome keeps
+            // `ext_messages` on, so its messages are drawn as they arrive rather than
+            // collected here.
             self.startup_message_capture =
                 StartupMessageCapture::UntilFirstFlush(StartupFlushReason::FirstGrid);
         }
@@ -1914,6 +2288,22 @@ impl Editor {
     fn replay_startup_messages(&self) {
         self.send_draw_batch(vec![DrawCommand::ReplayStartupMessages]);
     }
+}
+
+/// Turns styled text into the cells a strip draws.
+///
+/// Attribute 0 is Neovim's "default": a cell with no style of its own.
+fn styled_cells(content: &StyledContent) -> Vec<GridLineCell> {
+    content
+        .iter()
+        .flat_map(|(attribute, text)| {
+            text.chars().map(move |character| GridLineCell {
+                text: character.to_string(),
+                highlight_id: Some(*attribute),
+                repeat: None,
+            })
+        })
+        .collect()
 }
 
 fn grid_line_cells_to_text(cells: &[GridLineCell]) -> String {

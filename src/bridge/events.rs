@@ -501,6 +501,8 @@ pub enum RedrawEvent {
         prompt: String,
         indent: u64,
         level: u64,
+        /// Attribute the prompt is drawn with, when Neovim sends one.
+        prompt_attribute: Option<u64>,
     },
     #[allow(unused)]
     CommandLinePosition {
@@ -552,6 +554,10 @@ pub enum RedrawEvent {
     Suspend,
     NeovimSessionStarted,
     StartupMessageUiRestored,
+    /// The user typed or clicked. Not a server event: the client sends it to itself, so
+    /// that what is on screen for a moment — messages, mostly — can be retired on input
+    /// rather than on a screen change Neovim never announces.
+    Input,
     NeovideSetRedraw(bool),
     /// The statuslines the client asked for, in reply to
     /// [`crate::bridge::ParallelCommand::Statuslines`].
@@ -1154,8 +1160,9 @@ fn parse_styled_content(line: Value) -> Result<StyledContent> {
 }
 
 fn parse_cmdline_show(cmdline_show_arguments: Vec<Value>) -> Result<RedrawEvent> {
-    let [content, position, first_character, prompt, indent, level] =
-        extract_values(cmdline_show_arguments)?;
+    let (required, [prompt_attribute]) =
+        extract_values_with_optional::<6, 1>(cmdline_show_arguments)?;
+    let [content, position, first_character, prompt, indent, level] = required;
 
     Ok(RedrawEvent::CommandLineShow {
         content: parse_styled_content(content)?,
@@ -1164,6 +1171,13 @@ fn parse_cmdline_show(cmdline_show_arguments: Vec<Value>) -> Result<RedrawEvent>
         prompt: parse_string(prompt)?,
         indent: parse_u64(indent)?,
         level: parse_u64(level)?,
+        // `hl_id` was added after the rest of the event, and is -1 when there is no
+        // prompt to draw.
+        prompt_attribute: prompt_attribute
+            .map(parse_i64)
+            .transpose()?
+            .filter(|id| *id >= 0)
+            .map(|id| id as u64),
     })
 }
 

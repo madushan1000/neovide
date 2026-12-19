@@ -717,6 +717,15 @@ async fn restore_builtin_message_ui(
     let last_set_sid = cmdheight_last_set_sid(nvim).await?;
     let restored_cmdheight =
         cmdheight_to_restore(pre_attach_cmdheight.as_ref(), &cmdheight, last_set_sid);
+    if ui_owns_chrome(nvim).await? {
+        // The client draws the command line and the messages itself (`ext_windows`), so
+        // both extensions stay on and the rows they would use are given up: with
+        // `'cmdheight'` 0 Neovim stops drawing the `'ruler'` there and the client has the
+        // whole canvas.
+        nvim.set_option("cmdheight", Value::from(0)).await.context("Clear cmdheight failed")?;
+        return Ok(());
+    }
+
     disable_ui_option(nvim, "ext_messages").await?;
     disable_ui_option(nvim, "ext_cmdline").await?;
     if let Some(cmdheight) = restored_cmdheight {
@@ -724,6 +733,27 @@ async fn restore_builtin_message_ui(
     }
 
     Ok(())
+}
+
+/// Whether this UI asked for the chrome, i.e. whether the client draws the command line
+/// and the messages itself. Read from Neovim rather than from the settings, because it is
+/// Neovim's view that decides whether the bottom rows are still its own to draw in.
+async fn ui_owns_chrome(nvim: &Neovim<NeovimWriter>) -> Result<bool> {
+    let value = nvim
+        .exec_lua(
+            indoc::indoc! {r#"
+                for _, ui in ipairs(vim.api.nvim_list_uis()) do
+                  if ui.ext_cmdline and ui.ext_messages then
+                    return true
+                  end
+                end
+                return false
+            "#},
+            call_args![],
+        )
+        .await
+        .context("Read UI extensions failed")?;
+    Ok(value.as_bool().unwrap_or(false))
 }
 
 async fn replay_startup_messages(

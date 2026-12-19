@@ -317,6 +317,16 @@ async fn create_neovim_session(
     #[cfg(target_os = "macos")]
     options.set_hlstate_external(true);
 
+    if cmdline_settings.ext_windows {
+        // The chrome is the client's, so both the command line and the messages are
+        // handed over whole: Neovim sends `cmdline_show`/`cmdline_pos`/`cmdline_hide` and
+        // `msg_show`/`msg_clear`/`msg_showcmd` and draws none of it. Paired with
+        // `'cmdheight'` 0 (which `ext_messages` sets itself) this is also what stops
+        // Neovim putting its `'ruler'` on the row the client draws in.
+        options.set_cmdline_external(true);
+        options.set_messages_external(true);
+    }
+
     // We can close the handle here, as Neovim already owns it
     #[cfg(not(target_os = "windows"))]
     if let Some(fd) = session.stdin_fd.take() {
