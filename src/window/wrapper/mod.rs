@@ -59,6 +59,7 @@ use crate::bridge::unregister_route_handler;
 use crate::clipboard::ClipboardHandle;
 use crate::cmd_line::GeometryArgs;
 use crate::cmd_line::MouseCursorIcon;
+use crate::editor::DEFAULT_CANVAS;
 use crate::editor::EditorCommand;
 use crate::editor::EditorCommands;
 use crate::profiling::tracy_frame;
@@ -355,9 +356,6 @@ pub struct WinitWindowWrapper {
     /// so moving between windows of one session is not a focus transition and must not
     /// reach `nvim_ui_set_focus`.
     focused_views: FxHashSet<WindowId>,
-    /// Windows that were closed but kept: their GPU context is what makes destroying
-    /// them unsafe while other windows draw, so they are hidden and reused instead.
-    parked_views: Vec<View>,
 
     settings: Arc<Settings>,
     clipboard: ClipboardHandle,
@@ -393,7 +391,6 @@ impl WinitWindowWrapper {
             keyboard_manager: KeyboardManager::new(settings.clone()),
             ui_state: UIState::Initing,
             focused_views: Default::default(),
-            parked_views: Vec::new(),
             settings: settings.clone(),
             clipboard: clipboard_handle,
             startup_error,
@@ -897,6 +894,7 @@ impl WinitWindowWrapper {
 
         let mut should_render = true;
         let mut pending_focus_event: Option<bool> = None;
+        let mut canvas_resized: Option<u64> = None;
         #[cfg(target_os = "macos")]
         let mut resized = false;
 
@@ -931,6 +929,9 @@ impl WinitWindowWrapper {
                             macos_feature.borrow_mut().handle_size_changed();
                         }
                     }
+                    // A canvas that is not the base grid's has no size but the one this
+                    // client reports, so every resize of its window is one to report.
+                    canvas_resized = Some(route.canvas);
                 }
                 WindowEvent::DroppedFile(path) => {
                     tracy_zone!("DroppedFile");
@@ -993,6 +994,10 @@ impl WinitWindowWrapper {
         if resized {
             self.update_scrollbar_layout_from_window(window_id);
             self.sync_native_tabs_resize(window_id);
+        }
+
+        if let Some(canvas) = canvas_resized {
+            self.report_canvas_size(canvas, window_id);
         }
 
         should_render |= message_selection_needs_render;
@@ -1506,32 +1511,37 @@ impl WinitWindowWrapper {
         Some(window.id())
     }
 
-    /// Shows a parked window again, for `canvas`, instead of creating another one.
-    ///
-    /// A parked window keeps its GPU context: creating a replacement for every popout
-    /// would leak one per window closed, and destroying it is what the drivers here do
-    /// not survive.
-    fn reuse_parked_view(&mut self, canvas: u64) -> Option<WindowId> {
-        let mut view = self.parked_views.pop()?;
-        view.canvas = canvas;
-        {
-            // It still holds the content of the canvas it showed last; the redraw that
-            // follows this fills in the one it shows now.
-            let mut renderer = view.window.renderer.borrow_mut();
-            renderer.clear();
-        }
-        let window_id = view.window.winit_window.id();
-        view.window.winit_window.set_visible(true);
-        view.window.winit_window.request_redraw();
-        set_active_route_handler(view.session_id);
-        self.views.insert(window_id, view);
-        Some(window_id)
-    }
-
     /// The lowest canvas no window shows. Canvas 0 is the first window's.
     fn free_canvas(&self) -> u64 {
         let used: Vec<u64> = self.views.values().map(|view| view.canvas).collect();
         (1..).find(|canvas| !used.contains(canvas)).unwrap_or(1)
+    }
+
+    /// Whether `window_id` shows the canvas Neovim's base grid is drawn on.
+    ///
+    /// Neovim has one UI, so it only ever resizes one grid: the canvas showing it is sized
+    /// by Neovim, and every other canvas is sized by this client.
+    fn shows_base_canvas(&self, window_id: WindowId) -> bool {
+        self.views.get(&window_id).is_some_and(|route| route.canvas == DEFAULT_CANVAS)
+    }
+
+    /// Tells the editor how much grid space `canvas` has, as `window_id` shows it.
+    ///
+    /// A canvas other than the base grid's has no size of Neovim's: it is the cells that fit
+    /// in the OS window, which are the view's to measure and the editor's to tile.
+    fn report_canvas_size(&self, canvas: u64, window_id: WindowId) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let Some(route) = self.views.get(&window_id) else {
+            return;
+        };
+        let grid_scale = route.window.renderer.borrow().grid_renderer.grid_scale;
+        let grid_size = self.get_grid_size_from_window(window_id, grid_scale, MIN_GRID_SIZE);
+        session.commands.send(EditorCommand::SetCanvasSize {
+            canvas,
+            size: crate::editor::Size::new(grid_size.width as u64, grid_size.height as u64),
+        });
     }
 
     /// Moves the window the cursor is in into a new OS window of the same session.
@@ -1548,23 +1558,13 @@ impl WinitWindowWrapper {
             return;
         };
         let canvas = self.free_canvas();
-        let window_id = self
-            .reuse_parked_view(canvas)
-            .or_else(|| self.create_view(event_loop, proxy, session_id, canvas));
-        let Some(window_id) = window_id else {
+        let Some(window_id) = self.create_view(event_loop, proxy, session_id, canvas) else {
             return;
         };
-        let grid_size =
-            self.views.get(&window_id).map(|view| view.window.renderer.borrow().get_grid_size());
+        self.report_canvas_size(canvas, window_id);
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        if let Some(grid_size) = grid_size {
-            session.commands.send(EditorCommand::SetCanvasSize {
-                canvas,
-                size: crate::editor::Size::new(grid_size.width as u64, grid_size.height as u64),
-            });
-        }
         session.commands.send(EditorCommand::MoveCurrentWindowToCanvas(canvas));
         redraw_everything(&session.neovim_handler);
         // The session already passed `UIState::FirstFrame` with its first window, so the
@@ -1588,12 +1588,9 @@ impl WinitWindowWrapper {
             .map(|view| view.canvas)
             .min()
             .unwrap_or(crate::editor::DEFAULT_CANVAS);
-        // Wayland has no way to hide a toplevel: a client that hides one destroys the
-        // surface. Destroying it is what the GPU drivers here do not survive while another
-        // window draws, so the window is minimized instead and the view parked.
-        view.window.winit_window.set_visible(false);
-        view.window.winit_window.set_minimized(true);
-        self.parked_views.push(view);
+        // The window goes away with the view. Its GL context dies with it, which is safe
+        // because every window shares one display and no window owns it.
+        drop(view);
         if let Some(session) = self.session.as_ref() {
             session.commands.send(EditorCommand::MergeCanvas { from: canvas, into });
             redraw_everything(&session.neovim_handler);
@@ -1977,6 +1974,7 @@ impl WinitWindowWrapper {
             None => None,
         };
 
+        let session_id = self.session_for_view(window_id);
         if let Some(route) = self.views.remove(&window_id) {
             let window = route.window.winit_window.clone();
             window.set_visible(false);
@@ -1994,6 +1992,18 @@ impl WinitWindowWrapper {
 
         if self.views.is_empty() {
             self.ui_state = UIState::Initing;
+        }
+
+        // What ended is the connection, not one of its windows: a session with no view
+        // left is not a state that persists, so it goes with the last one.
+        if let Some(session_id) = session_id
+            && self.view_for_session(session_id).is_none()
+        {
+            self.session.take().filter(|session| session.session_id == session_id);
+            unregister_route_handler(session_id);
+            if self.pending_window_creation == Some(session_id) {
+                self.pending_window_creation = None;
+            }
         }
 
         transition_error
@@ -2624,8 +2634,17 @@ impl WinitWindowWrapper {
             return;
         }
 
+        let base = self.shows_base_canvas(window_id);
         if let Some(route) = self.views.get_mut(&window_id) {
             route.state.saved_grid_size = Some(grid_size);
+            if !base {
+                // Recorded so the size is not re-measured every frame, and left unsent:
+                // this view's canvas is the editor's to tile, not Neovim's to resize.
+                route.window.last_synced_grid_size = Some(grid_size);
+            }
+        }
+        if !base {
+            return;
         }
 
         log::info!(

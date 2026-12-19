@@ -198,6 +198,11 @@ impl Layout {
         if !had_window {
             return false;
         }
+        // A layout of one window has nothing to collapse into: the window is the root.
+        if matches!(&self.root, Some(Node::Leaf(leaf)) if leaf.grid == grid) {
+            self.root = None;
+            return true;
+        }
         let Some(root) = self.root.as_mut() else {
             return false;
         };
@@ -1263,6 +1268,16 @@ mod tests {
 
         assert_eq!((0, 0, 80, 24), rect(&layout, CANVAS, 2));
         assert_eq!(1, layout.leaves().len());
+    }
+
+    #[test]
+    fn removing_the_only_window_empties_the_layout() {
+        let mut layout = Layout::new();
+        layout.upsert(1, 2);
+        assert!(layout.remove(2));
+
+        assert!(layout.leaves().is_empty());
+        assert!(!layout.remove(2));
     }
 
     #[test]

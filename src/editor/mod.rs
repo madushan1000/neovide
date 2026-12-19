@@ -204,26 +204,50 @@ const CMDLINE_ROWS: u64 = 1;
 
 /// Grid ids for the strips this client draws itself.
 ///
-/// Neovim hands out grid handles from 1 upwards, so keeping chrome well above that range
-/// keeps the two namespaces apart without having to track allocations.
-pub(crate) const CHROME_GRID_BASE: u64 = 1_000_000;
+/// Neovim's grid handles are not the small numbers they look like: a window grid can be
+/// `1001000`, which is exactly what a strip of window `1000` would be called if the two
+/// namespaces were close. They start at `1 << 40` here, high enough that no handle Neovim
+/// hands out can reach them, and each kind gets a range of its own so the predicates below
+/// stay range checks.
+pub(crate) const CHROME_GRID_BASE: u64 = 1 << 40;
 
 /// Style ids for the colours this client resolves itself.
 ///
 /// Neovim's attribute ids come from `hl_attr_define`; the statusline is drawn from colours
 /// the client looks up, so those styles are registered under ids of their own.
-const CHROME_STYLE_BASE: u64 = 1_000_000_000;
+const CHROME_STYLE_BASE: u64 = 1 << 50;
 
 /// Grid ids for separator strips: they belong to no window, so they get their own range.
-pub(crate) const SEPARATOR_GRID_BASE: u64 = 2_000_000;
+pub(crate) const SEPARATOR_GRID_BASE: u64 = 1 << 41;
 
-/// The grid the command line is drawn in. There is only ever one, in the row the tree
-/// keeps at the bottom of the canvas.
-pub(crate) const CMDLINE_GRID_ID: u64 = 3_000_000;
+/// How many ids one canvas's separators take, so two canvases cannot collide.
+const SEPARATOR_STRIDE: u64 = 1_000;
 
-/// The grid messages are drawn in: a band over the bottom of the canvas, above the
-/// command line. Only one is needed; messages stack within it.
-const MESSAGE_GRID_ID: u64 = 4_000_000;
+/// Grid ids for the row the command line is drawn in: one strip per canvas.
+const CMDLINE_GRID_BASE: u64 = 1 << 42;
+
+/// The footer strip of the default canvas.
+pub(crate) const CMDLINE_GRID_ID: u64 = CMDLINE_GRID_BASE;
+
+/// Grid ids for the band messages are drawn in: one band per canvas, and messages stack
+/// within it.
+const MESSAGE_GRID_BASE: u64 = 1 << 43;
+
+/// The statusline strip of the window with handle `window`.
+///
+/// A window belongs to exactly one canvas, so its handle already tells the strips apart.
+fn statusline_grid(window: u64) -> u64 { CHROME_GRID_BASE + window }
+
+/// The footer strip of `canvas`.
+fn cmdline_grid(canvas: u64) -> u64 { CMDLINE_GRID_BASE + canvas }
+
+/// The message band of `canvas`.
+fn message_grid(canvas: u64) -> u64 { MESSAGE_GRID_BASE + canvas }
+
+/// The separator strip at `index` on `canvas`.
+fn separator_grid(canvas: u64, index: usize) -> u64 {
+    SEPARATOR_GRID_BASE + canvas * SEPARATOR_STRIDE + index as u64
+}
 
 /// Whether `grid` is a strip this client draws itself: a statusline, a separator, the
 /// command line or the message band.
@@ -346,6 +370,14 @@ pub struct Editor {
     canvases: BTreeMap<u64, Canvas>,
     /// The canvas each tiled grid is laid out on.
     canvas_of_grid: HashMap<u64, u64>,
+    /// The chrome every canvas keeps: a statusline row under each window and a separator
+    /// column between side-by-side panes, both drawn by this client.
+    chrome: Chrome,
+    /// The canvas each strip this client draws was last drawn on.
+    ///
+    /// A strip can change canvas — the statusline of a window follows the window — and the
+    /// pixels it left behind belong to the canvas it left, which is where they are cleared.
+    chrome_canvas: HashMap<u64, u64>,
     ext_windows: bool,
     /// Sizes already reported to Neovim, so an unchanged rectangle is not re-sent.
     reported_sizes: HashMap<u64, Size>,
@@ -355,8 +387,8 @@ pub struct Editor {
     separator_style: StatuslineStyle,
     /// The character a separator column is filled with.
     separator_fill: String,
-    /// How many separator strips are currently drawn.
-    separator_strips: usize,
+    /// How many separator strips are currently drawn, per canvas.
+    separator_strips: HashMap<u64, usize>,
     /// A drag in progress on a separator, and the size it started from.
     gutter_drag: Option<GutterDragState>,
     /// Style ids this client handed out, so the same colours reuse one id.
@@ -374,11 +406,11 @@ pub struct Editor {
     applied_rects: Option<HashMap<u64, GridRect<u64>>>,
     /// The command line, when Neovim is showing one (`ext_cmdline`).
     cmdline: Option<Cmdline>,
-    /// Whether the footer strip is currently drawn.
-    cmdline_drawn: bool,
-    /// Whether the empty strip still has to be closed: the clear and the close cannot
-    /// travel in the same batch without the renderer dropping the clear.
-    cmdline_closing: bool,
+    /// The canvases whose footer strip is currently drawn.
+    cmdline_drawn: HashSet<u64>,
+    /// The canvases whose empty footer still has to be closed: the clear and the close
+    /// cannot travel in the same batch without the renderer dropping the clear.
+    cmdline_closing: HashSet<u64>,
     /// Style ids for the cursor cell of the command line, per attribute it sits on.
     caret_styles: HashMap<Option<u64>, u64>,
     /// Messages Neovim has shown (`ext_messages`), newest last.
@@ -431,23 +463,26 @@ impl Editor {
         settings: Arc<Settings>,
     ) -> Self {
         let ext_windows = settings.get::<CmdLineSettings>().ext_windows;
+        // A statusline under every window and a separator between panes, both drawn by
+        // this client: Neovim sends no chrome under a client-owned layout. Every canvas
+        // keeps the same room, which is why it is remembered rather than passed around.
+        let chrome =
+            if ext_windows { Chrome { statusline: 1, separator: 1 } } else { Chrome::default() };
         let mut layout = Layout::new();
-        if ext_windows {
-            // A statusline under every window and a separator between panes, both drawn
-            // by this client: Neovim sends no chrome under a client-owned layout.
-            layout.set_chrome(Chrome { statusline: 1, separator: 1 });
-        }
+        layout.set_chrome(chrome);
         let canvas = Canvas { layout, size: Size::default() };
         Editor {
             windows: HashMap::new(),
             canvases: BTreeMap::from([(DEFAULT_CANVAS, canvas)]),
             canvas_of_grid: HashMap::new(),
+            chrome,
+            chrome_canvas: HashMap::new(),
             ext_windows,
             reported_sizes: HashMap::new(),
             statusline_band: StatuslineStyle::default(),
             separator_style: StatuslineStyle::default(),
             separator_fill: "│".to_string(),
-            separator_strips: 0,
+            separator_strips: HashMap::new(),
             gutter_drag: None,
             chrome_styles: HashMap::new(),
             next_chrome_style: 0,
@@ -456,8 +491,8 @@ impl Editor {
             statuslines_requested: None,
             applied_rects: None,
             cmdline: None,
-            cmdline_drawn: false,
-            cmdline_closing: false,
+            cmdline_drawn: HashSet::new(),
+            cmdline_closing: HashSet::new(),
             caret_styles: HashMap::new(),
             messages: Messages::default(),
             showcmd: None,
@@ -611,8 +646,8 @@ impl Editor {
                 self.send_cursor_info();
                 self.advance_startup_capture_on_flush();
                 self.refresh_statuslines();
-                if self.cmdline_closing {
-                    // The footer strip was cleared in the last batch and can be closed in
+                if !self.cmdline_closing.is_empty() {
+                    // A footer strip was cleared in the last batch and can be closed in
                     // this one, which is a batch later than the clear.
                     self.draw_footer();
                 }
@@ -763,7 +798,16 @@ impl Editor {
                     // The position and size are computed from Neovim's frame tree, which
                     // does not describe this layout: the event only says the window
                     // exists, and the tree places it.
-                    let canvas = self.canvas_id_of(grid);
+                    //
+                    // The canvas is looked up by the window, not by its grid: Neovim hands
+                    // out a new grid for a window it resized, and reading the canvas off
+                    // the grid would pull a window the client moved back to the default
+                    // one.
+                    let canvas = self
+                        .canvases
+                        .iter()
+                        .find_map(|(id, canvas)| canvas.layout.holds(window).then_some(*id))
+                        .unwrap_or_else(|| self.canvas_id_of(grid));
                     if !self.canvas_mut(canvas).layout.upsert(window, grid) {
                         debug!("win_pos for unplaced window {window} (grid {grid})");
                     }
@@ -1192,9 +1236,12 @@ impl Editor {
 
     /// Canvas `id`, created if it did not exist yet.
     fn canvas_mut(&mut self, id: u64) -> &mut Canvas {
-        self.canvases
-            .entry(id)
-            .or_insert_with(|| Canvas { layout: Layout::new(), size: Size::default() })
+        let chrome = self.chrome;
+        self.canvases.entry(id).or_insert_with(|| {
+            let mut layout = Layout::new();
+            layout.set_chrome(chrome);
+            Canvas { layout, size: Size::default() }
+        })
     }
 
     /// Takes `grid` out of the tree, wherever it was.
@@ -1267,10 +1314,6 @@ impl Editor {
                             .collect()
                     })
                     .unwrap_or_default();
-                if grids.is_empty() {
-                    self.canvases.remove(&from);
-                    return;
-                }
                 for (grid, window) in grids {
                     if let Some(source) = self.canvases.get_mut(&from) {
                         source.layout.remove(grid);
@@ -1279,6 +1322,16 @@ impl Editor {
                     self.canvas_of_grid.insert(grid, into);
                 }
                 self.canvases.remove(&from);
+                self.cmdline_drawn.remove(&from);
+                self.cmdline_closing.remove(&from);
+                // The strips of the canvas that went away are drawn on it, and every one
+                // of them would stay on screen otherwise: no window is left to repaint it.
+                let separators = self.separator_strips.remove(&from).unwrap_or_default();
+                self.close_chrome_strip(cmdline_grid(from));
+                self.close_chrome_strip(message_grid(from));
+                for index in 0..separators {
+                    self.close_chrome_strip(separator_grid(from, index));
+                }
                 self.apply_layout();
             }
         }
@@ -1312,6 +1365,7 @@ impl Editor {
         self.refresh_statuslines();
         self.draw_statuslines();
         self.draw_footer();
+        self.draw_messages();
     }
 
     /// Places the windows of canvas `id`, and tells Neovim the sizes it chose.
@@ -1424,10 +1478,7 @@ impl Editor {
 
         let stale: Vec<u64> = self.statusline_strips.difference(&drawn).copied().collect();
         for window in stale {
-            let grid = CHROME_GRID_BASE + window;
-            if let Some(strip) = self.windows.remove(&grid) {
-                strip.close(&mut self.draw_command_batcher);
-            }
+            self.close_chrome_strip(statusline_grid(window));
         }
         self.statusline_strips = drawn;
         self.statuslines
@@ -1471,10 +1522,10 @@ impl Editor {
         };
 
         for (window, rect, width, height) in strips {
-            let grid = CHROME_GRID_BASE + window;
+            let grid = statusline_grid(window);
             drawn.insert(window);
 
-            self.set_chrome_position(grid, rect);
+            self.set_chrome_position(id, grid, rect);
             let runs = self.statuslines.get(&window).cloned().unwrap_or_default();
             let mut cells = styled_text_cells(
                 runs.iter().map(|run| (self.style_id(run.style), run.text.as_str())),
@@ -1513,18 +1564,26 @@ impl Editor {
         if !self.ext_windows {
             return;
         }
-        let canvas = self.layout_canvas(DEFAULT_CANVAS);
+        // Every OS window shows the command line: it belongs to the session, the row it
+        // sits in belongs to the canvas, so there is one strip per canvas.
+        let canvases: Vec<u64> = self.canvases.keys().copied().collect();
+        for id in canvases {
+            self.draw_canvas_footer(id);
+        }
+    }
+
+    /// Draws the footer row of canvas `id`.
+    fn draw_canvas_footer(&mut self, id: u64) {
+        let canvas = self.layout_canvas(id);
         if canvas.width == 0 || canvas.height == 0 {
             return;
         }
+        let grid = cmdline_grid(id);
 
-        if self.cmdline_closing {
+        if self.cmdline_closing.remove(&id) {
             // The clear went out in the previous batch; the strip itself can go now.
-            if let Some(strip) = self.windows.remove(&CMDLINE_GRID_ID) {
-                strip.close(&mut self.draw_command_batcher);
-            }
-            self.cmdline_drawn = false;
-            self.cmdline_closing = false;
+            self.cmdline_drawn.remove(&id);
+            self.close_chrome_strip(grid);
         }
 
         let width = canvas.width;
@@ -1535,7 +1594,7 @@ impl Editor {
             (false, Some(content)) => Some(content),
             _ => None,
         };
-        if row.is_none() && showcmd.is_none() && !self.cmdline_drawn {
+        if row.is_none() && showcmd.is_none() && !self.cmdline_drawn.contains(&id) {
             return;
         }
 
@@ -1580,8 +1639,8 @@ impl Editor {
 
         let rect =
             GridRect::from_origin_and_size((0, canvas.height).into(), (width, CMDLINE_ROWS).into());
-        self.set_chrome_position(CMDLINE_GRID_ID, rect);
-        if let Some(strip) = self.windows.get_mut(&CMDLINE_GRID_ID) {
+        self.set_chrome_position(id, grid, rect);
+        if let Some(strip) = self.windows.get_mut(&grid) {
             for line in 0..CMDLINE_ROWS {
                 strip.draw_grid_line(
                     &mut self.draw_command_batcher,
@@ -1594,11 +1653,11 @@ impl Editor {
         }
 
         if row.is_some() || showcmd.is_some() {
-            self.cmdline_drawn = true;
+            self.cmdline_drawn.insert(id);
         } else {
             // Cleared: one pass later the strip is closed, so the clear is not dropped
             // along with the window it was drawn into.
-            self.cmdline_closing = true;
+            self.cmdline_closing.insert(id);
         }
     }
 
@@ -1626,15 +1685,24 @@ impl Editor {
         if !self.ext_windows {
             return;
         }
-        let canvas = self.layout_canvas(DEFAULT_CANVAS);
+        // Messages are the session's; the band they cover is the canvas's. Each OS window
+        // shows the messages of the connection it shows, over its own layout.
+        let canvases: Vec<u64> = self.canvases.keys().copied().collect();
+        for id in canvases {
+            self.draw_canvas_messages(id);
+        }
+    }
+
+    /// Draws the message band of canvas `id`.
+    fn draw_canvas_messages(&mut self, id: u64) {
+        let canvas = self.layout_canvas(id);
         if canvas.width == 0 || canvas.height == 0 {
             return;
         }
+        let grid = message_grid(id);
 
         if self.messages.is_empty() {
-            if let Some(strip) = self.windows.remove(&MESSAGE_GRID_ID) {
-                strip.close(&mut self.draw_command_batcher);
-            }
+            self.close_chrome_strip(grid);
             return;
         }
 
@@ -1649,7 +1717,7 @@ impl Editor {
         let height = (lines.len() as u64).min(bottom);
         let rect =
             GridRect::from_origin_and_size((0, bottom - height).into(), (width, height).into());
-        self.set_chrome_position(MESSAGE_GRID_ID, rect);
+        self.set_chrome_position(id, grid, rect);
 
         let band = self.message_style_id(0);
         for (row, line) in lines.iter().enumerate() {
@@ -1664,7 +1732,7 @@ impl Editor {
                 highlight_id: Some(band),
                 repeat: None,
             });
-            if let Some(strip) = self.windows.get_mut(&MESSAGE_GRID_ID) {
+            if let Some(strip) = self.windows.get_mut(&grid) {
                 strip.draw_grid_line(
                     &mut self.draw_command_batcher,
                     row as u64,
@@ -1776,17 +1844,25 @@ impl Editor {
 
     /// Fills the cells kept between side-by-side panes with the vertical separator.
     fn draw_separators(&mut self) {
-        let area = self.layout_canvas(DEFAULT_CANVAS);
+        let canvases: Vec<u64> = self.canvases.keys().copied().collect();
+        for id in canvases {
+            self.draw_canvas_separators(id);
+        }
+    }
+
+    /// Draws the separators between the panes of canvas `id`.
+    fn draw_canvas_separators(&mut self, id: u64) {
+        let area = self.layout_canvas(id);
         let separators = self
             .canvases
-            .get(&DEFAULT_CANVAS)
+            .get(&id)
             .map(|canvas| canvas.layout.separator_rects(area))
             .unwrap_or_default();
         let style = self.style_id(self.separator_style);
 
         for (index, rect) in separators.iter().enumerate() {
-            let grid = SEPARATOR_GRID_BASE + index as u64;
-            self.set_chrome_position(grid, *rect);
+            let grid = separator_grid(id, index);
+            self.set_chrome_position(id, grid, *rect);
             let height = rect.max.y - rect.min.y;
             let width = rect.max.x - rect.min.x;
             // A separator is a column, not a line: one cell per row.
@@ -1809,13 +1885,11 @@ impl Editor {
         }
 
         // Separators that are no longer between anything are closed.
-        for index in separators.len()..self.separator_strips {
-            let grid = SEPARATOR_GRID_BASE + index as u64;
-            if let Some(strip) = self.windows.remove(&grid) {
-                strip.close(&mut self.draw_command_batcher);
-            }
+        let drawn_before = self.separator_strips.get(&id).copied().unwrap_or_default();
+        for index in separators.len()..drawn_before {
+            self.close_chrome_strip(separator_grid(id, index));
         }
-        self.separator_strips = separators.len();
+        self.separator_strips.insert(id, separators.len());
     }
 
     /// The style id for a set of statusline colours, registering it the first time.
@@ -1831,7 +1905,23 @@ impl Editor {
     }
 
     /// Places a strip this client draws: it owns the grid, so it sets the size too.
-    fn set_chrome_position(&mut self, grid: u64, rect: GridRect<u64>) {
+    fn set_chrome_position(&mut self, canvas: u64, grid: u64, rect: GridRect<u64>) {
+        // A strip is no grid of Neovim's, so nothing else would say which canvas its
+        // batch belongs to: the routing needs it as much as a window does.
+        self.canvas_of_grid.insert(grid, canvas);
+        let previous = self.chrome_canvas.insert(grid, canvas);
+        match previous {
+            Some(previous) if previous != canvas => {
+                // It was drawn on another canvas and the pixels stayed there: clear them,
+                // and start again on this canvas instead of re-positioning the old strip.
+                self.send_canvas_batch(
+                    previous,
+                    vec![DrawCommand::Window { grid_id: grid, command: WindowDrawCommand::Close }],
+                );
+                self.windows.remove(&grid);
+            }
+            _ => {}
+        }
         let size = rect.size();
         let size = (size.width, size.height);
         let position = (rect.min.x as f64, rect.min.y as f64);
@@ -1848,6 +1938,20 @@ impl Editor {
             );
             self.windows.insert(grid, strip);
         }
+    }
+
+    /// Takes a strip this client drew off the screen and out of the batch routing.
+    fn close_chrome_strip(&mut self, grid: u64) {
+        // The strip is cleared on the canvas it was drawn on, which is not necessarily the
+        // one it would be routed to now.
+        if let Some(canvas) = self.chrome_canvas.remove(&grid) {
+            self.send_canvas_batch(
+                canvas,
+                vec![DrawCommand::Window { grid_id: grid, command: WindowDrawCommand::Close }],
+            );
+        }
+        self.canvas_of_grid.remove(&grid);
+        self.windows.remove(&grid);
     }
 
     fn set_window_position(&mut self, grid: u64, layout: TiledWindowLayout) {

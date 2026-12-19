@@ -864,7 +864,11 @@ impl ParallelCommand {
                         }
                     })
             }
-            ParallelCommand::RedrawAll => nvim.command("redraw!").await.context("RedrawAll failed"),
+            ParallelCommand::RedrawAll => nvim
+                .exec_lua("vim.api.nvim__redraw({ valid = false, flush = true })", call_args![])
+                .await
+                .context("RedrawAll failed")
+                .map(|_value| ()),
             ParallelCommand::StatuslineClick { window, column, button, modifier } => nvim
                 .call(
                     "nvim_ui_win_statusline_click",
