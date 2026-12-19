@@ -28,6 +28,7 @@ use super::NeovimHandler;
 use super::RedrawEvent;
 use super::Settings;
 use super::StartupMessage;
+use super::Statuslines;
 use super::set_background_if_allowed;
 use super::show_error_message;
 use super::show_error_status;
@@ -585,16 +586,49 @@ fn normalize_file_drop_path(path: String, windows: bool) -> String {
 #[derive(Debug, Clone, AsRefStr)]
 pub enum ParallelCommand {
     Quit,
-    Resize { width: u64, height: u64 },
-    FileDrop { path: String, tabs: Option<bool> },
+    Resize {
+        width: u64,
+        height: u64,
+    },
+    /// Report the size of a window to Neovim, which takes it as authoritative when a UI
+    /// owns the layout (`ext_windows`).
+    ResizeWindow {
+        grid: u64,
+        width: u64,
+        height: u64,
+    },
+    /// Moves the focus, as asked for by `win_move_cursor`: the client owns the layout, so
+    /// it is also the one that knows which window is next to which.
+    SetCurrentWindow {
+        window: u64,
+    },
+    /// Asks Neovim to evaluate the statusline of each window, and routes the answer back
+    /// into the editor loop as [`RedrawEvent::Statuslines`].
+    Statuslines {
+        windows: Vec<u64>,
+    },
+    FileDrop {
+        path: String,
+        tabs: Option<bool>,
+    },
     FocusLost,
     FocusGained,
     DisplayAvailableFonts(Vec<String>),
-    ShowError { lines: Vec<String> },
-    ShowErrorStatus { message: String },
-    SetBackground { background: String },
-    FlushStartupMessages { messages: Vec<StartupMessage> },
-    ReplayStartupMessages { messages: Vec<StartupMessage> },
+    ShowError {
+        lines: Vec<String>,
+    },
+    ShowErrorStatus {
+        message: String,
+    },
+    SetBackground {
+        background: String,
+    },
+    FlushStartupMessages {
+        messages: Vec<StartupMessage>,
+    },
+    ReplayStartupMessages {
+        messages: Vec<StartupMessage>,
+    },
 }
 
 async fn display_available_fonts(
@@ -714,6 +748,23 @@ async fn flush_startup_messages(
     result
 }
 
+const STATUSLINES_LUA: &str = include_str!("../../lua/statuslines.lua");
+
+/// Reads the JSON `lua/statuslines.lua` returns.
+fn parse_statuslines(value: Value) -> Option<Statuslines> {
+    let Value::String(json) = value else {
+        return None;
+    };
+    let json = json.as_str()?;
+    match serde_json::from_str::<Statuslines>(json) {
+        Ok(statuslines) => Some(statuslines),
+        Err(err) => {
+            log::error!("Could not read the statusline reply: {err}");
+            None
+        }
+    }
+}
+
 impl ParallelCommand {
     async fn execute(
         self,
@@ -741,6 +792,37 @@ impl ParallelCommand {
                 .ui_try_resize(width.max(10) as i64, height.max(3) as i64)
                 .await
                 .context("Resize failed"),
+            ParallelCommand::ResizeWindow { grid, width, height } => nvim
+                .call(
+                    "nvim_ui_try_resize_grid",
+                    call_args![grid as i64, width as i64, height as i64],
+                )
+                .await
+                .context("ResizeWindow failed")
+                .and_then(|result| {
+                    // Nvim reports a refused size as an error value, not an RPC failure.
+                    result.map_err(|err| anyhow::anyhow!("ResizeWindow rejected: {err}"))
+                })
+                .map(|_value| ()),
+            ParallelCommand::SetCurrentWindow { window } => nvim
+                .call("nvim_set_current_win", call_args![window as i64])
+                .await
+                .context("SetCurrentWindow failed")
+                .map(|_value| ()),
+            ParallelCommand::Statuslines { windows } => {
+                let windows =
+                    Value::Array(windows.into_iter().map(|w| Value::from(w as i64)).collect());
+                nvim.exec_lua(STATUSLINES_LUA, call_args![windows])
+                    .await
+                    .context("Statuslines failed")
+                    .map(|value| {
+                        // The statusline is drawn by this client, so the reply is routed
+                        // back to the editor loop rather than used here.
+                        if let Some(statuslines) = parse_statuslines(value) {
+                            handler.send_redraw_event(RedrawEvent::Statuslines(statuslines));
+                        }
+                    })
+            }
             ParallelCommand::FocusLost => {
                 nvim.ui_set_focus(false).await.context("FocusLost failed")
             }
@@ -946,6 +1028,7 @@ mod tests {
     use super::HandlerRegistry;
     use super::cmdheight_to_restore;
     use super::normalize_file_drop_path;
+    use super::parse_statuslines;
     use crate::window::RouteId;
 
     #[test]
@@ -1033,5 +1116,39 @@ mod tests {
     #[test]
     fn cmdheight_restore_skips_zero_without_pre_attach_value() {
         assert_eq!(cmdheight_to_restore(None, &Value::from(0), super::SID_API_CLIENT), None);
+    }
+    #[test]
+    fn parses_the_statusline_reply() {
+        let json = r#"{
+            "statusline": {"fg": 16777215, "bg": 3355443},
+            "separator": {"fg": 5592405},
+            "fill": "│",
+            "windows": [
+                {
+                    "window": 1000,
+                    "runs": [
+                        {"text": "[Scratch] ", "style": {"fg": 16777215, "bg": 3355443}},
+                        {"text": "1,1", "style": {"bold": true}}
+                    ]
+                }
+            ]
+        }"#;
+
+        let parsed = parse_statuslines(Value::from(json)).expect("the reply should parse");
+        assert_eq!(Some(3355443), parsed.statusline.bg);
+        assert_eq!("\u{2502}", parsed.fill);
+        assert_eq!(1, parsed.windows.len());
+        let runs = &parsed.windows[0].runs;
+        assert_eq!("[Scratch] ", runs[0].text);
+        assert_eq!(Some(16777215), runs[0].style.fg);
+        assert_eq!("1,1", runs[1].text);
+        assert!(runs[1].style.bold);
+        assert_eq!(None, runs[1].style.bg);
+    }
+
+    #[test]
+    fn a_reply_that_is_not_json_is_ignored() {
+        assert!(parse_statuslines(Value::from("not json")).is_none());
+        assert!(parse_statuslines(Value::Nil).is_none());
     }
 }

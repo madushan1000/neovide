@@ -20,7 +20,12 @@ use crate::units::GridSize;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WindowType {
     Editor,
-    Message { scrolled: bool },
+    Message {
+        scrolled: bool,
+    },
+    /// A strip this client draws itself: a statusline row, a separator column. It has no
+    /// buffer behind it, so nothing scrolls, anchors or takes focus.
+    Chrome,
 }
 
 /// The window identity and outer rectangle supplied by win_pos.

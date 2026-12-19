@@ -1,19 +1,17 @@
 //! Client-owned window layout (|ui-ext-windows|).
 //!
-//! Not wired to the renderer yet: the next step feeds this tree from the event stream
-//! and replaces the payload of `win_pos` with [`Layout::rects`], which is also when the
-//! rectangles start being reported back to Neovim. Until then the tree is only exercised
-//! by its own tests, hence the allow.
-#![allow(dead_code)]
-//!
-//! When Neovim hands the layout to the UI, the positions in `win_pos` are computed
-//! from a frame tree that no longer describes what the user sees, so this module keeps
-//! the tree itself: which windows exist, how they are nested, and how big they are.
+//! When Neovim hands the layout to the UI, the positions and sizes in `win_pos` are
+//! computed from a frame tree that no longer describes what the user sees, so this
+//! module keeps the tree itself: which windows exist, how they are nested, and how big
+//! they are.
 //!
 //! The tree is built from the layout requests Neovim sends (`win_split`,
-//! `win_layout_reset`, `win_hide`, …) plus the window set in `win_pos`. Sizes reported
-//! by `win_pos` are weights and initial guesses only; once the tree tiles a canvas the
-//! resulting rectangle is the truth, and it is what gets reported back to Neovim.
+//! `win_layout_reset`, `win_hide`, …), and `win_pos` only says which windows exist. A
+//! size reported by the server is never taken as geometry: under a client-owned layout
+//! those sizes are what the frame tree produced, and adopting them makes the tree
+//! inherit the server's idea of the split ratios. [`Layout::settle`] is the other
+//! direction — it tiles the canvas and writes the resulting cell counts back, so every
+//! split starts from sizes that add up to what is on screen.
 //!
 //! Splitting a canvas is integer arithmetic on whole cells: the remainder always goes
 //! to the last child so the children exactly cover the parent, never one cell short.
@@ -84,6 +82,22 @@ impl Size {
     fn weight(self, axis: Axis) -> u64 { self.along(axis).max(1) }
 }
 
+/// Space the client keeps for itself between and below windows.
+///
+/// Neovim only reports text areas once the layout is client-owned, so the room for a
+/// statusline, the separators between panes and the command line is the client's to
+/// carve out. These are whole cells, which is the only unit a grid layout has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Chrome {
+    /// Rows below each window, for that window's statusline.
+    pub statusline: u64,
+    /// Cells between side-by-side siblings, for the vertical separator line.
+    ///
+    /// Stacked windows need none: the upper window's statusline sits on the row between
+    /// them, the way it does in Neovim itself.
+    pub separator: u64,
+}
+
 /// A window: the thing Neovim has a grid for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Leaf {
@@ -109,40 +123,70 @@ pub struct Split {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Layout {
     root: Option<Node>,
+    chrome: Chrome,
 }
 
 impl Layout {
     pub fn new() -> Self { Self::default() }
 
-    pub fn is_empty(&self) -> bool { self.root.is_none() }
+    /// Sets how much of every window and of every split is kept for chrome.
+    pub fn set_chrome(&mut self, chrome: Chrome) { self.chrome = chrome; }
 
-    /// Adds a window, or updates its size if it is already in the tree.
-    pub fn upsert(&mut self, leaf: Leaf) {
+    /// The part of a window's area that its grid covers: the area minus its statusline.
+    ///
+    /// Neovim is told this size, so the text has to fit in it exactly. A window with no
+    /// room to spare keeps one row of text rather than a statusline and no text at all.
+    pub fn text_rect(&self, rect: GridRect<u64>) -> GridRect<u64> {
+        let height = rect.max.y - rect.min.y;
+        let keep = self.chrome.statusline.min(height.saturating_sub(1));
+        GridRect::from_origin_and_size(rect.min, (rect.max.x - rect.min.x, height - keep).into())
+    }
+
+    /// Records that a window exists.
+    ///
+    /// The size the server reports for it is deliberately dropped: this tree decides
+    /// geometry, and [`Layout::settle`] gives a new window its cell count. A window
+    /// already in the tree only has its grid refreshed — Neovim may hand out a new grid
+    /// for a window it moved.
+    /// @return whether the window is now in the tree
+    pub fn upsert(&mut self, window: u64, grid: u64) -> bool {
         match self.root.as_mut() {
-            None => self.root = Some(Node::Leaf(leaf)),
-            Some(root) => upsert_in(root, leaf),
+            None => {
+                self.root = Some(Node::Leaf(Leaf { window, grid, size: Size::default() }));
+                true
+            }
+            Some(root) => upsert_in(root, window, grid),
         }
     }
 
-    /// Divides `from`'s area, putting `leaf` on `edge` of it.
+    /// Divides `from`'s area, putting a new window on `edge` of it.
     ///
-    /// When `from` already sits in a split on the same axis, `leaf` is inserted as a
-    /// sibling instead of nesting another split, which is what Neovim's own frame code
-    /// does — otherwise every split would deepen the tree by one level.
-    pub fn split(&mut self, from: u64, leaf: Leaf, edge: Edge) {
+    /// When `from` already sits in a split on the same axis, the new window is inserted
+    /// as a sibling instead of nesting another split, which is what Neovim's own frame
+    /// code does — otherwise every split would deepen the tree by one level.
+    /// @return whether `from` was found; a false means the tree gained no window
+    pub fn split(&mut self, from: u64, window: u64, grid: u64, edge: Edge) -> bool {
+        let leaf = Leaf { window, grid, size: Size::default() };
         match self.root.as_mut() {
-            None => self.root = Some(Node::Leaf(leaf)),
-            Some(root) => {
-                split_in(root, from, leaf, edge);
+            None => {
+                self.root = Some(Node::Leaf(leaf));
+                true
             }
+            Some(root) => split_in(root, from, leaf, edge, self.chrome.separator),
         }
     }
 
     /// Removes a window, collapsing splits that are left with a single child.
-    pub fn remove(&mut self, grid: u64) {
+    /// @return whether the window was part of the layout
+    pub fn remove(&mut self, grid: u64) -> bool {
+        let had_window = self.has_grid(grid);
+        if !had_window {
+            return false;
+        }
         let Some(root) = self.root.as_mut() else {
-            return;
+            return false;
         };
+
         remove_in(root, grid);
 
         // A root split with one child left is not a split any more; nested ones are
@@ -157,7 +201,23 @@ impl Layout {
                 None => break,
             }
         }
+        had_window
     }
+
+    /// The window a grid belongs to, or None when the grid is not a laid-out window.
+    ///
+    /// Not every grid is a window: the message area gets one too, and a cursor reported
+    /// there must not be mistaken for the focused window.
+    pub fn window(&self, grid: u64) -> Option<u64> {
+        self.leaves().iter().find(|leaf| leaf.grid == grid).map(|leaf| leaf.window)
+    }
+
+    /// Whether a window is part of the layout.
+    pub fn holds(&self, window: u64) -> bool {
+        self.leaves().iter().any(|leaf| leaf.window == window)
+    }
+
+    fn has_grid(&self, grid: u64) -> bool { self.window(grid).is_some() }
 
     /// Forgets the whole set: the tabpage changed and the windows are not ours to keep.
     pub fn clear(&mut self) { self.root = None; }
@@ -176,33 +236,369 @@ impl Layout {
     pub fn rects(&self, canvas: Size) -> HashMap<u64, GridRect<u64>> {
         let mut rects = HashMap::new();
         if let Some(root) = self.root.as_ref() {
-            assign_rects(root, (0, 0), canvas, &mut rects);
+            assign_rects(root, (0, 0), canvas, self.chrome.separator, &mut rects);
+        }
+        rects
+    }
+
+    /// Finds the window `count` steps from `from_grid` towards `edge`.
+    ///
+    /// The direction is a `win_move_cursor` request: Neovim hands the movement to the UI
+    /// because only the UI knows where the windows are, so the neighbour is decided here
+    /// from the rectangles the tree would draw. `cursor` is the cursor cell on the canvas
+    /// and settles the common case of several windows sharing the edge being entered:
+    /// the one under the cursor wins, as in `win_neighbor()`.
+    /// @return the window to focus, or None when the edge is already the outermost one
+    pub fn neighbor(
+        &self,
+        canvas: Size,
+        from_grid: u64,
+        edge: Edge,
+        count: u64,
+        cursor: (u64, u64),
+    ) -> Option<u64> {
+        let rects = self.rects(canvas);
+        let mut current = from_grid;
+        let mut window = None;
+        for _ in 0..count.max(1) {
+            current = step_neighbor(&rects, current, edge, cursor)?;
+            window = self.window(current);
+        }
+        window
+    }
+
+    /// The cells kept between side-by-side children, in tree order.
+    ///
+    /// These are the columns a client draws its vertical separator in. Stacked children
+    /// contribute none: the statusline of the window above divides them.
+    pub fn separator_rects(&self, canvas: Size) -> Vec<GridRect<u64>> {
+        let mut separators = Vec::new();
+        if let Some(root) = self.root.as_ref() {
+            separators_in(root, (0, 0), canvas, self.chrome.separator, &mut separators);
+        }
+        separators
+    }
+
+    /// Gives every window the same share of its parent, like `:wincmd =`.
+    ///
+    /// Neovim asks for this from `'equalalways'` and `:wincmd =`. Equal weights at every
+    /// level is what "the same size" means in a tree of splits, and it is what the next
+    /// `settle` turns into real cells.
+    pub fn equalize(&mut self) {
+        if let Some(root) = self.root.as_mut() {
+            equalize_in(root);
+        }
+    }
+
+    /// Gives a window the size the server proposed for it.
+    ///
+    /// `win_resize` is a hint: Neovim reports what it would have used for `:resize` and
+    /// leaves the size to the client. The window takes exactly the cells it asked for and
+    /// the rest of its split goes to its siblings in the proportions they already had —
+    /// which is the same operation a dragged separator will need.
+    ///
+    /// An axis is applied only where it is decided. With one row of windows nothing
+    /// shares the row axis, so `:resize` there is ignored: Neovim's frame may be shorter
+    /// than the screen, while this canvas is filled by design, and honouring the hint
+    /// would leave dead cells below the row.
+    /// @return whether any axis of the window was placed
+    pub fn resize(&mut self, grid: u64, size: Size) -> bool {
+        let mut resized = false;
+        // A window's width is decided by its nearest ancestor split on the column axis,
+        // its height by the nearest one on the row axis, so each dimension is applied
+        // where it is actually decided.
+        for axis in [Axis::Columns, Axis::Rows] {
+            let requested = size.along(axis);
+            if self.resize_axis(grid, axis, requested) {
+                resized = true;
+            }
+        }
+        resized
+    }
+
+    fn resize_axis(&mut self, grid: u64, axis: Axis, requested: u64) -> bool {
+        let Some((path, index)) = self.axis_split_for(grid, axis) else {
+            return false;
+        };
+        let Some(root) = self.root.as_mut() else {
+            return false;
+        };
+        let Some(split) = split_at(root, &path) else {
+            return false;
+        };
+
+        let gaps = split.children.len().saturating_sub(1) as u64;
+        let weights: Vec<u64> = split.children.iter().map(|child| weight_of(child, axis)).collect();
+        // The weights already are the cells the children share: the separators are not
+        // part of them.
+        let available: u64 = weights.iter().sum::<u64>().max(1);
+        let current = weights[index].max(1);
+        let others: u64 = weights
+            .iter()
+            .enumerate()
+            .filter(|(other, _)| *other != index)
+            .map(|(_, weight)| *weight)
+            .sum::<u64>()
+            .max(1);
+
+        // One cell is left for each of the other children, so nothing is squeezed out.
+        let requested = requested.clamp(1, available.saturating_sub(gaps).max(1));
+        let room = available.saturating_sub(requested);
+        // The window's own share, and each sibling scaled by one common factor so they
+        // keep the proportions they had.
+        scale_subtree(&mut split.children[index], axis, requested, current);
+        for other in 0..split.children.len() {
+            if other == index {
+                continue;
+            }
+            scale_subtree(&mut split.children[other], axis, room, others);
+        }
+        true
+    }
+
+    /// The deepest split that decides a window's extent along `axis`, and where the
+    /// window sits inside it.
+    fn axis_split_for(&self, grid: u64, axis: Axis) -> Option<(Vec<usize>, usize)> {
+        let mut found = None;
+        if let Some(root) = self.root.as_ref() {
+            find_axis_split(root, &mut Vec::new(), grid, axis, &mut found);
+        }
+        found
+    }
+
+    /// Moves a window to an edge of the whole layout, as `CTRL-W H/J/K/L` asks.
+    ///
+    /// The window leaves its split — which collapses if it is left with one child — and
+    /// becomes the outermost one on that side, keeping its size.
+    /// @return whether the window is part of the layout
+    pub fn move_to_edge(&mut self, grid: u64, edge: Edge) -> bool {
+        let Some(leaf) = self.leaves().into_iter().find(|leaf| leaf.grid == grid) else {
+            return false;
+        };
+        if !self.remove(grid) {
+            return false;
+        }
+        self.pin(leaf, edge);
+        true
+    }
+
+    /// Swaps a window with the next one beside it, like `CTRL-W x`.
+    ///
+    /// Siblings in a split are the windows that sit side by side, which is the order
+    /// `CTRL-W w` walks, so swapping them keeps both in step.
+    /// @return whether the window is part of the layout
+    pub fn exchange(&mut self, grid: u64, count: u64) -> bool {
+        let Some((path, index)) = self.locate(grid) else {
+            return false;
+        };
+        let Some(root) = self.root.as_mut() else {
+            return false;
+        };
+        let Some(parent) = split_at(root, &path) else {
+            return false;
+        };
+        let siblings = parent.children.len();
+        if siblings < 2 {
+            return false;
+        }
+
+        let mut at = index;
+        for _ in 0..count.max(1) {
+            let next = (at + 1) % siblings;
+            parent.children.swap(at, next);
+            at = next;
+        }
+        true
+    }
+
+    /// Rotates the windows of a split, like `CTRL-W r` and `CTRL-W R`.
+    ///
+    /// The server's comment is the contract: upwards (1) makes the second window the
+    /// first, downwards (0) makes the first window the second.
+    /// @return whether the window is part of the layout
+    pub fn rotate(&mut self, grid: u64, direction: u64, count: u64) -> bool {
+        let Some((path, _)) = self.locate(grid) else {
+            return false;
+        };
+        let Some(root) = self.root.as_mut() else {
+            return false;
+        };
+        let Some(parent) = split_at(root, &path) else {
+            return false;
+        };
+        let siblings = parent.children.len();
+        if siblings < 2 {
+            return false;
+        }
+
+        let steps = (count.max(1) as usize) % siblings;
+        if direction == 0 {
+            parent.children.rotate_right(steps);
+        } else {
+            parent.children.rotate_left(steps);
+        }
+        true
+    }
+
+    /// Puts a window at an edge of the whole canvas.
+    ///
+    /// A root split on the same axis just gains the window at that end; otherwise the
+    /// whole layout becomes one side of a new split, which is what "make this the
+    /// leftmost window" means.
+    fn pin(&mut self, leaf: Leaf, edge: Edge) {
+        let axis = edge.axis();
+        match self.root.as_mut() {
+            None => self.root = Some(Node::Leaf(leaf)),
+            Some(root) => {
+                if let Node::Split(split) = root
+                    && split.axis == axis
+                {
+                    let at = if edge.is_before() { 0 } else { split.children.len() };
+                    split.children.insert(at, Node::Leaf(leaf));
+                    return;
+                }
+
+                let existing = std::mem::replace(root, Node::Leaf(leaf));
+                let children = if edge.is_before() {
+                    vec![Node::Leaf(leaf), existing]
+                } else {
+                    vec![existing, Node::Leaf(leaf)]
+                };
+                *root = Node::Split(Split { axis, children });
+            }
+        }
+    }
+
+    /// The split a window sits in, and the window's index in it.
+    fn locate(&self, grid: u64) -> Option<(Vec<usize>, usize)> {
+        fn walk(node: &Node, grid: u64, path: &mut Vec<usize>) -> Option<(Vec<usize>, usize)> {
+            let Node::Split(split) = node else {
+                return None;
+            };
+            for (index, child) in split.children.iter().enumerate() {
+                match child {
+                    Node::Leaf(leaf) if leaf.grid == grid => return Some((path.clone(), index)),
+                    Node::Leaf(_) => {}
+                    Node::Split(_) => {
+                        path.push(index);
+                        if let Some(found) = walk(child, grid, path) {
+                            return Some(found);
+                        }
+                        path.pop();
+                    }
+                }
+            }
+            None
+        }
+
+        walk(self.root.as_ref()?, grid, &mut Vec::new())
+    }
+
+    /// Tiles `canvas`, then adopts the result as the sizes in the tree.
+    ///
+    /// This is the step that keeps the tree consistent: after it, each axis of every
+    /// split adds up to the canvas, so the next split divides real cells instead of
+    /// compounding a guess. Call it whenever the tree is about to be drawn.
+    pub fn settle(&mut self, canvas: Size) -> HashMap<u64, GridRect<u64>> {
+        let rects = self.rects(canvas);
+        if let Some(root) = self.root.as_mut() {
+            settle_in(root, &rects);
         }
         rects
     }
 }
 
-fn upsert_in(node: &mut Node, leaf: Leaf) {
-    match node {
-        Node::Leaf(existing) if existing.window == leaf.window => {
-            existing.grid = leaf.grid;
-            existing.size = leaf.size;
+/// The grid adjacent to `grid` towards `edge`, preferring the neighbour that shares the
+/// most of the edge it is being entered through.
+fn step_neighbor(
+    rects: &HashMap<u64, GridRect<u64>>,
+    grid: u64,
+    edge: Edge,
+    cursor: (u64, u64),
+) -> Option<u64> {
+    let here = *rects.get(&grid)?;
+    let mut best: Option<(u64, bool, u64)> = None;
+    for (candidate, rect) in rects {
+        if *candidate == grid {
+            continue;
         }
-        Node::Leaf(_) => {}
+        let (beyond, shared) = match edge {
+            Edge::Right => {
+                (rect.min.x >= here.max.x, overlap(here.min.y, here.max.y, rect.min.y, rect.max.y))
+            }
+            Edge::Left => {
+                (rect.max.x <= here.min.x, overlap(here.min.y, here.max.y, rect.min.y, rect.max.y))
+            }
+            Edge::Below => {
+                (rect.min.y >= here.max.y, overlap(here.min.x, here.max.x, rect.min.x, rect.max.x))
+            }
+            Edge::Above => {
+                (rect.max.y <= here.min.y, overlap(here.min.x, here.max.x, rect.min.x, rect.max.x))
+            }
+        };
+        if !beyond || shared == 0 {
+            continue;
+        }
+        // The window the cursor is level with is the one being entered; failing that the
+        // longer shared edge wins, and the lower grid id settles the rest so the choice
+        // does not depend on hash iteration order.
+        let level = match edge {
+            Edge::Right | Edge::Left => cursor.1 >= rect.min.y && cursor.1 < rect.max.y,
+            Edge::Below | Edge::Above => cursor.0 >= rect.min.x && cursor.0 < rect.max.x,
+        };
+        let better = match best {
+            None => true,
+            Some((best_id, best_level, best_shared)) => match (level, best_level) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => shared > best_shared || (shared == best_shared && *candidate < best_id),
+            },
+        };
+        if better {
+            best = Some((*candidate, level, shared));
+        }
+    }
+    best.map(|(candidate, ..)| candidate)
+}
+
+/// Length of the shared span of two ranges.
+fn overlap(min1: u64, max1: u64, min2: u64, max2: u64) -> u64 {
+    max1.min(max2).saturating_sub(min1.max(min2))
+}
+
+/// Writes the rectangles back into the tree, so sizes and pixels agree.
+fn settle_in(node: &mut Node, rects: &HashMap<u64, GridRect<u64>>) {
+    match node {
+        Node::Leaf(leaf) => {
+            if let Some(rect) = rects.get(&leaf.grid) {
+                leaf.size = Size::new(rect.max.x - rect.min.x, rect.max.y - rect.min.y);
+            }
+        }
         Node::Split(split) => {
             for child in split.children.iter_mut() {
-                upsert_in(child, leaf);
+                settle_in(child, rects);
             }
         }
     }
 }
 
-fn split_in(node: &mut Node, from: u64, leaf: Leaf, edge: Edge) -> bool {
+fn upsert_in(node: &mut Node, window: u64, grid: u64) -> bool {
+    match node {
+        Node::Leaf(existing) if existing.window == window => {
+            existing.grid = grid;
+            true
+        }
+        Node::Leaf(_) => false,
+        Node::Split(split) => split.children.iter_mut().any(|child| upsert_in(child, window, grid)),
+    }
+}
+
+fn split_in(node: &mut Node, from: u64, leaf: Leaf, edge: Edge, separator: u64) -> bool {
     let axis = edge.axis();
     match node {
         Node::Leaf(existing) if existing.window == from => {
             let mut new = leaf;
-            divide(existing, &mut new, axis);
+            divide(existing, &mut new, axis, separator);
             let original = Node::Leaf(*existing);
             let children = if edge.is_before() {
                 vec![Node::Leaf(new), original]
@@ -215,34 +611,37 @@ fn split_in(node: &mut Node, from: u64, leaf: Leaf, edge: Edge) -> bool {
         Node::Leaf(_) => false,
         Node::Split(split) => {
             // Insert next to the target when it already shares this axis.
-            if split.axis == axis {
-                if let Some(position) = split
-                    .children
-                    .iter()
-                    .position(|child| matches!(child, Node::Leaf(l) if l.window == from))
-                {
-                    let mut new = leaf;
-                    if let Node::Leaf(target) = &mut split.children[position] {
-                        divide(target, &mut new, axis);
-                    }
-                    let at = if edge.is_before() { position } else { position + 1 };
-                    split.children.insert(at, Node::Leaf(new));
-                    return true;
+            let sibling = split.axis == axis;
+            let position = split
+                .children
+                .iter()
+                .position(|child| matches!(child, Node::Leaf(l) if l.window == from));
+            if let (true, Some(position)) = (sibling, position) {
+                let mut new = leaf;
+                if let Node::Leaf(target) = &mut split.children[position] {
+                    divide(target, &mut new, axis, separator);
                 }
+                let at = if edge.is_before() { position } else { position + 1 };
+                split.children.insert(at, Node::Leaf(new));
+                return true;
             }
-            split.children.iter_mut().any(|child| split_in(child, from, leaf, edge))
+            split.children.iter_mut().any(|child| split_in(child, from, leaf, edge, separator))
         }
     }
 }
 
 /// Halves `target`'s extent along `axis`, giving the other half to `new`.
 ///
-/// A window created by a split has no size of its own yet, and the target's size is a
-/// stale guess. Splitting it is what Neovim's frame code does, so both windows end up
-/// even and the sizes reported back agree with what is on screen.
-fn divide(target: &mut Leaf, new: &mut Leaf, axis: Axis) {
-    let total = target.size.along(axis).max(2);
-    let kept = total / 2;
+/// A window created by a split starts with an even share, the way `'equalalways'` lays
+/// out a new split, and the odd cell stays with the window that was split. The separator
+/// that will be drawn between the two is not part of either share.
+fn divide(target: &mut Leaf, new: &mut Leaf, axis: Axis, separator: u64) {
+    let gap = match axis {
+        Axis::Columns => separator,
+        Axis::Rows => 0,
+    };
+    let total = target.size.along(axis).saturating_sub(gap).max(2);
+    let kept = total.div_ceil(2);
     let given = total - kept;
     set_along(&mut target.size, axis, kept);
     set_along(&mut new.size, axis, given);
@@ -252,6 +651,83 @@ fn set_along(size: &mut Size, axis: Axis, value: u64) {
     match axis {
         Axis::Rows => size.height = value,
         Axis::Columns => size.width = value,
+    }
+}
+
+/// Walks to the deepest split on `axis` that holds `grid`, remembering the path and the
+/// index of the child the window is in.
+fn find_axis_split(
+    node: &Node,
+    path: &mut Vec<usize>,
+    grid: u64,
+    axis: Axis,
+    found: &mut Option<(Vec<usize>, usize)>,
+) {
+    let Node::Split(split) = node else {
+        return;
+    };
+    for (index, child) in split.children.iter().enumerate() {
+        if !holds(child, grid) {
+            continue;
+        }
+        if split.axis == axis {
+            *found = Some((path.clone(), index));
+        }
+        path.push(index);
+        find_axis_split(child, path, grid, axis, found);
+        path.pop();
+    }
+}
+
+fn holds(node: &Node, grid: u64) -> bool {
+    match node {
+        Node::Leaf(leaf) => leaf.grid == grid,
+        Node::Split(split) => split.children.iter().any(|child| holds(child, grid)),
+    }
+}
+
+/// Scales every window of a subtree along `axis` by `numerator / denominator`.
+///
+/// The weight of a subtree is derived from its windows, so scaling all of them scales the
+/// share the subtree takes, which is how the siblings of a resized window make room.
+fn scale_subtree(node: &mut Node, axis: Axis, numerator: u64, denominator: u64) {
+    match node {
+        Node::Leaf(leaf) => {
+            let current = leaf.size.along(axis);
+            let scaled = current.saturating_mul(numerator) / denominator.max(1);
+            set_along(&mut leaf.size, axis, scaled.max(1));
+        }
+        Node::Split(split) => {
+            for child in split.children.iter_mut() {
+                scale_subtree(child, axis, numerator, denominator);
+            }
+        }
+    }
+}
+
+fn equalize_in(node: &mut Node) {
+    match node {
+        Node::Leaf(leaf) => leaf.size = Size::new(1, 1),
+        Node::Split(split) => {
+            for child in split.children.iter_mut() {
+                equalize_in(child);
+            }
+        }
+    }
+}
+
+/// Walks to a split by the indices `Layout::locate` reports.
+fn split_at<'a>(root: &'a mut Node, path: &[usize]) -> Option<&'a mut Split> {
+    let mut node = root;
+    for index in path {
+        let Node::Split(split) = node else {
+            return None;
+        };
+        node = split.children.get_mut(*index)?;
+    }
+    match node {
+        Node::Split(split) => Some(split),
+        Node::Leaf(_) => None,
     }
 }
 
@@ -279,11 +755,77 @@ fn collect_leaves(node: &Node, leaves: &mut Vec<Leaf>) {
     }
 }
 
+/// Collects the gutter cells of every column split, mirroring [`assign_rects`].
+fn separators_in(
+    node: &Node,
+    origin: (u64, u64),
+    area: Size,
+    separator: u64,
+    separators: &mut Vec<GridRect<u64>>,
+) {
+    let Node::Split(split) = node else {
+        return;
+    };
+
+    let axis = split.axis;
+    let gap = match axis {
+        Axis::Columns => separator,
+        Axis::Rows => 0,
+    };
+    let gaps = split.children.len().saturating_sub(1) as u64;
+    let weights: Vec<u64> = split.children.iter().map(|c| weight_of(c, axis)).collect();
+    let total: u64 = weights.iter().sum::<u64>().max(1);
+    let extent = area.along(axis);
+    let available = extent.saturating_sub(gaps.saturating_mul(gap));
+
+    let mut given = 0;
+    let mut offset = 0;
+    for (index, child) in split.children.iter().enumerate() {
+        let share = if index + 1 == split.children.len() {
+            available.saturating_sub(given)
+        } else {
+            available.saturating_mul(weights[index]) / total
+        };
+        let child_area = match axis {
+            Axis::Rows => Size::new(area.width, share),
+            Axis::Columns => Size::new(share, area.height),
+        };
+        let child_origin = match axis {
+            Axis::Rows => (origin.0, origin.1 + offset),
+            Axis::Columns => (origin.0 + offset, origin.1),
+        };
+        separators_in(child, child_origin, child_area, separator, separators);
+
+        given += share;
+        offset += share;
+        if index + 1 != split.children.len() && gap > 0 {
+            // The cells between this child and the next are the separator's.
+            let gutter = match axis {
+                Axis::Columns => GridRect::from_origin_and_size(
+                    (origin.0 + offset, origin.1).into(),
+                    (gap, area.height).into(),
+                ),
+                Axis::Rows => GridRect::from_origin_and_size(
+                    (origin.0, origin.1 + offset).into(),
+                    (area.width, gap).into(),
+                ),
+            };
+            separators.push(gutter);
+            offset += gap;
+        }
+    }
+}
+
 /// Assigns `origin`/`area` of the canvas to `node`, recursively.
+///
+/// `separator` cells are kept between siblings, so a split of `k` children gives away
+/// `k - 1` cells to the client. The last child still takes the remainder, which is what
+/// keeps the children of a split covering their parent exactly.
 fn assign_rects(
     node: &Node,
     origin: (u64, u64),
     area: Size,
+    separator: u64,
     rects: &mut HashMap<u64, GridRect<u64>>,
 ) {
     match node {
@@ -297,13 +839,24 @@ fn assign_rects(
             let axis = split.axis;
             let weights: Vec<u64> = split.children.iter().map(|c| weight_of(c, axis)).collect();
             let total: u64 = weights.iter().sum::<u64>().max(1);
+            // Only side-by-side children need a separator: stacked ones are already
+            // divided by the statusline of the window above.
+            let gap = match axis {
+                Axis::Columns => separator,
+                Axis::Rows => 0,
+            };
+            let gaps = split.children.len().saturating_sub(1) as u64;
             let extent = area.along(axis);
+            let available = extent.saturating_sub(gaps.saturating_mul(gap));
+            // `given` counts cells handed to children, `offset` counts the whole extent
+            // consumed, separators included: the two differ by the gaps so far.
+            let mut given = 0;
             let mut offset = 0;
             for (index, child) in split.children.iter().enumerate() {
                 let share = if index + 1 == split.children.len() {
-                    extent.saturating_sub(offset) // the remainder goes to the last child
+                    available.saturating_sub(given) // the remainder goes to the last child
                 } else {
-                    extent.saturating_mul(weights[index]) / total
+                    available.saturating_mul(weights[index]) / total
                 };
                 let child_area = match axis {
                     Axis::Rows => Size::new(area.width, share),
@@ -313,8 +866,9 @@ fn assign_rects(
                     Axis::Rows => (origin.0, origin.1 + offset),
                     Axis::Columns => (origin.0 + offset, origin.1),
                 };
-                assign_rects(child, child_origin, child_area, rects);
-                offset += share;
+                assign_rects(child, child_origin, child_area, separator, rects);
+                given += share;
+                offset += share + if index + 1 == split.children.len() { 0 } else { gap };
             }
         }
     }
@@ -339,10 +893,6 @@ fn weight_of(node: &Node, axis: Axis) -> u64 {
 mod tests {
     use super::*;
 
-    fn leaf(window: u64, grid: u64, width: u64, height: u64) -> Leaf {
-        Leaf { window, grid, size: Size::new(width, height) }
-    }
-
     fn rect(layout: &Layout, canvas: Size, grid: u64) -> (u64, u64, u64, u64) {
         let rect = layout.rects(canvas)[&grid];
         (rect.min.x, rect.min.y, rect.max.x - rect.min.x, rect.max.y - rect.min.y)
@@ -353,7 +903,7 @@ mod tests {
     #[test]
     fn a_single_window_fills_the_canvas() {
         let mut layout = Layout::new();
-        layout.upsert(leaf(1, 2, 80, 24));
+        assert!(layout.upsert(1, 2));
 
         assert_eq!((0, 0, 80, 24), rect(&layout, CANVAS, 2));
     }
@@ -361,8 +911,8 @@ mod tests {
     #[test]
     fn a_vertical_split_divides_columns() {
         let mut layout = Layout::new();
-        layout.upsert(leaf(1, 2, 80, 24));
-        layout.split(1, leaf(2, 4, 40, 24), Edge::Left);
+        layout.upsert(1, 2);
+        assert!(layout.split(1, 2, 4, Edge::Left));
 
         // The new window asked to go left, so it is the first column.
         assert_eq!((0, 0, 40, 24), rect(&layout, CANVAS, 4));
@@ -372,8 +922,8 @@ mod tests {
     #[test]
     fn a_horizontal_split_divides_rows() {
         let mut layout = Layout::new();
-        layout.upsert(leaf(1, 2, 80, 24));
-        layout.split(1, leaf(2, 4, 80, 12), Edge::Below);
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Below);
 
         assert_eq!((0, 0, 80, 12), rect(&layout, CANVAS, 2));
         assert_eq!((0, 12, 80, 12), rect(&layout, CANVAS, 4));
@@ -382,9 +932,9 @@ mod tests {
     #[test]
     fn a_split_on_the_same_axis_becomes_a_sibling() {
         let mut layout = Layout::new();
-        layout.upsert(leaf(1, 2, 80, 24));
-        layout.split(1, leaf(2, 4, 0, 0), Edge::Right);
-        layout.split(2, leaf(3, 6, 0, 0), Edge::Right);
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Right);
+        layout.split(2, 3, 6, Edge::Right);
 
         // Three columns, not a vertical split nested inside another one.
         let Some(Node::Split(split)) = layout.root else {
@@ -403,29 +953,69 @@ mod tests {
     }
 
     #[test]
-    fn reported_sizes_become_the_share() {
+    fn a_window_is_announced_once_and_keeps_its_share() {
         let mut layout = Layout::new();
-        layout.upsert(leaf(1, 2, 80, 24));
-        layout.split(1, leaf(2, 4, 0, 0), Edge::Right);
-        // A split is even until something says otherwise.
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Right);
+        // A split is even.
         assert_eq!((0, 0, 40, 24), rect(&layout, CANVAS, 2));
 
-        // win_pos re-reports a smaller window for the second one, and the share follows.
-        layout.upsert(leaf(1, 2, 60, 24));
-        layout.upsert(leaf(2, 4, 20, 24));
-        assert_eq!((0, 0, 60, 24), rect(&layout, CANVAS, 2));
-        assert_eq!((60, 0, 20, 24), rect(&layout, CANVAS, 4));
+        // win_pos announces the same windows again, and may hand out a new grid for one.
+        assert!(layout.upsert(1, 2));
+        assert!(layout.upsert(2, 4));
+        assert_eq!((0, 0, 40, 24), rect(&layout, CANVAS, 2));
+        assert_eq!((40, 0, 40, 24), rect(&layout, CANVAS, 4));
+
+        assert!(layout.upsert(2, 9));
+        assert_eq!((40, 0, 40, 24), rect(&layout, CANVAS, 9));
+    }
+
+    #[test]
+    fn an_unknown_window_is_not_added() {
+        let mut layout = Layout::new();
+        layout.upsert(1, 2);
+
+        // Without a split request the tree has nowhere to put it; the caller reports
+        // this rather than growing the layout from a guess.
+        assert!(!layout.upsert(2, 4));
+        assert_eq!(1, layout.leaves().len());
+    }
+
+    #[test]
+    fn settle_makes_the_sizes_add_up_to_the_canvas() {
+        let mut layout = Layout::new();
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Below);
+        // Tiling a taller canvas leaves the tree with sizes that fill it.
+        layout.settle(Size::new(80, 40));
+
+        let heights: u64 = layout.leaves().iter().map(|leaf| leaf.size.height).sum();
+        assert_eq!(40, heights);
+
+        // Splitting again divides those real cells, not the guess they replaced.
+        assert!(layout.split(2, 3, 6, Edge::Below));
+        let heights: Vec<u64> = layout.leaves().iter().map(|leaf| leaf.size.height).collect();
+        assert_eq!(vec![20, 10, 10], heights);
+    }
+
+    #[test]
+    fn a_failed_split_leaves_the_tree_alone() {
+        let mut layout = Layout::new();
+        layout.upsert(1, 2);
+
+        assert!(!layout.split(99, 2, 4, Edge::Below));
+        assert_eq!(1, layout.leaves().len());
     }
 
     #[test]
     fn nested_splits_keep_their_area() {
         let mut layout = Layout::new();
-        layout.upsert(leaf(1, 2, 80, 24));
+        layout.upsert(1, 2);
         // Window 1 gets a row below it, then a column to its right. The column split
         // applies to window 1 only, the way Neovim splits the window that has the
         // cursor, not the whole row.
-        layout.split(1, leaf(2, 4, 0, 0), Edge::Below);
-        layout.split(1, leaf(3, 6, 0, 0), Edge::Right);
+        layout.split(1, 2, 4, Edge::Below);
+        layout.split(1, 1, 6, Edge::Right);
 
         let (left_x, left_y, left_w, left_h) = rect(&layout, CANVAS, 2);
         let (right_x, right_y, right_w, right_h) = rect(&layout, CANVAS, 6);
@@ -445,8 +1035,8 @@ mod tests {
     #[test]
     fn removing_a_window_gives_its_area_back() {
         let mut layout = Layout::new();
-        layout.upsert(leaf(1, 2, 80, 24));
-        layout.split(1, leaf(2, 4, 40, 24), Edge::Right);
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Right);
         layout.remove(4);
 
         assert_eq!((0, 0, 80, 24), rect(&layout, CANVAS, 2));
@@ -456,9 +1046,9 @@ mod tests {
     #[test]
     fn removing_a_leaf_collapses_its_split() {
         let mut layout = Layout::new();
-        layout.upsert(leaf(1, 2, 80, 24));
-        layout.split(1, leaf(2, 4, 40, 24), Edge::Below);
-        layout.split(1, leaf(3, 6, 40, 24), Edge::Right);
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Below);
+        layout.split(1, 1, 6, Edge::Right);
         layout.remove(4);
 
         assert!(matches!(layout.root, Some(Node::Split(Split { axis: Axis::Columns, .. }))));
@@ -467,13 +1057,329 @@ mod tests {
     #[test]
     fn rects_cover_the_canvas_without_overlapping() {
         let mut layout = Layout::new();
-        layout.upsert(leaf(1, 2, 80, 24));
-        layout.split(1, leaf(2, 4, 30, 24), Edge::Right);
-        layout.split(2, leaf(3, 6, 30, 10), Edge::Below);
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Right);
+        layout.split(2, 3, 6, Edge::Below);
 
         let rects = layout.rects(CANVAS);
         let area: u64 = rects.values().map(|r| (r.max.x - r.min.x) * (r.max.y - r.min.y)).sum();
         assert_eq!(CANVAS.width * CANVAS.height, area, "rects must tile the canvas");
+    }
+
+    #[test]
+    fn a_neighbor_is_the_window_that_shares_the_edge() {
+        let mut layout = Layout::new();
+        // Window 1 keeps the left column whole; the right column holds two rows.
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Right);
+        layout.split(2, 3, 6, Edge::Below);
+
+        assert_eq!(Some(2), layout.neighbor(CANVAS, 2, Edge::Right, 1, (0, 0)));
+        // The left column is full height, so it has no neighbour below.
+        assert_eq!(None, layout.neighbor(CANVAS, 2, Edge::Below, 1, (0, 0)));
+        assert_eq!(Some(1), layout.neighbor(CANVAS, 4, Edge::Left, 1, (0, 0)));
+        assert_eq!(Some(3), layout.neighbor(CANVAS, 4, Edge::Below, 1, (0, 0)));
+        // Nothing is right of the rightmost column.
+        assert_eq!(None, layout.neighbor(CANVAS, 4, Edge::Right, 1, (0, 0)));
+    }
+
+    #[test]
+    fn the_cursor_decides_between_windows_on_the_same_edge() {
+        let mut layout = Layout::new();
+        // Two rows on the left, one full-height column on the right.
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Right);
+        layout.split(1, 3, 6, Edge::Below);
+
+        // The left column is the first window; it splits into two rows.
+        let top = layout.rects(CANVAS)[&2];
+        // Moving left from the right column picks the row the cursor is on.
+        let right = layout.rects(CANVAS)[&4];
+        let upper = (right.min.x, top.min.y + 1);
+        let lower = (right.min.x, top.max.y + 1);
+        assert_eq!(Some(1), layout.neighbor(CANVAS, 4, Edge::Left, 1, upper));
+        assert_eq!(Some(3), layout.neighbor(CANVAS, 4, Edge::Left, 1, lower));
+    }
+
+    #[test]
+    fn a_neighbor_counts_steps() {
+        let mut layout = Layout::new();
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Right);
+        layout.split(2, 3, 6, Edge::Right);
+
+        // Three columns, so two steps right from the first column is the third window.
+        assert_eq!(Some(2), layout.neighbor(CANVAS, 2, Edge::Right, 1, (0, 0)));
+        assert_eq!(Some(3), layout.neighbor(CANVAS, 2, Edge::Right, 2, (0, 0)));
+        // More steps than there are columns finds nothing, rather than wrapping around.
+        assert_eq!(None, layout.neighbor(CANVAS, 2, Edge::Right, 3, (0, 0)));
+    }
+
+    #[test]
+    fn a_separator_is_kept_between_siblings() {
+        let mut layout = Layout::new();
+        layout.set_chrome(Chrome { statusline: 0, separator: 1 });
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Right);
+
+        let left = layout.rects(CANVAS)[&2];
+        let right = layout.rects(CANVAS)[&4];
+        // One cell of the canvas goes to the separator that will be drawn between them.
+        assert_eq!((0, 0, 39, 24), (left.min.x, left.min.y, left.max.x, left.max.y));
+        assert_eq!((40, 0, 80, 24), (right.min.x, right.min.y, right.max.x, right.max.y));
+    }
+
+    #[test]
+    fn a_separator_between_every_pair_of_siblings() {
+        let mut layout = Layout::new();
+        layout.set_chrome(Chrome { statusline: 0, separator: 1 });
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Right);
+        layout.split(2, 3, 6, Edge::Right);
+
+        let rects = layout.rects(CANVAS);
+        // Three columns give away two cells, so the panes cover 78 of the 80 columns.
+        let covered: u64 = rects.values().map(|r| r.max.x - r.min.x).sum();
+        assert_eq!(78, covered);
+        let area: u64 = rects.values().map(|r| (r.max.x - r.min.x) * (r.max.y - r.min.y)).sum();
+        assert_eq!(78 * 24, area, "panes must not overlap");
+    }
+
+    #[test]
+    fn stacked_windows_need_no_separator() {
+        let mut layout = Layout::new();
+        layout.set_chrome(Chrome { statusline: 1, separator: 1 });
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Below);
+        layout.settle(CANVAS);
+
+        let upper = layout.rects(CANVAS)[&2];
+        let lower = layout.rects(CANVAS)[&4];
+        // The upper window's statusline is the row between the two, so the windows meet
+        // with no spare row and no overlapping cell.
+        assert_eq!(upper.max.y, lower.min.y);
+        assert_eq!(12, upper.max.y - upper.min.y);
+        assert_eq!(24, lower.max.y);
+    }
+
+    #[test]
+    fn separators_are_the_cells_no_window_gets() {
+        let mut layout = Layout::new();
+        layout.set_chrome(Chrome { statusline: 0, separator: 1 });
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Right);
+        layout.split(2, 3, 6, Edge::Right);
+
+        let separators = layout.separator_rects(CANVAS);
+        assert_eq!(2, separators.len());
+
+        // Each gutter sits exactly between two panes and spans the whole height.
+        let rects = layout.rects(CANVAS);
+        let mut edges: Vec<(u64, u64)> = rects.values().map(|r| (r.min.x, r.max.x)).collect();
+        edges.sort();
+        assert_eq!((0, 26), edges[0]);
+        assert_eq!((separators[0].min.x, separators[0].max.x), (26, 27));
+        assert_eq!((27, 53), edges[1]);
+        assert_eq!((separators[1].min.x, separators[1].max.x), (53, 54));
+        assert_eq!((54, 80), edges[2]);
+        assert_eq!(24, separators[1].max.y - separators[1].min.y);
+    }
+
+    #[test]
+    fn a_statusline_is_kept_below_every_window() {
+        let mut layout = Layout::new();
+        layout.set_chrome(Chrome { statusline: 1, separator: 0 });
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Below);
+        layout.settle(CANVAS);
+
+        for grid in [2, 4] {
+            let text = layout.text_rect(layout.rects(CANVAS)[&grid]);
+            // The window covers 12 rows; its grid gets 11 of them and keeps the last for
+            // the statusline.
+            assert_eq!(11, text.max.y - text.min.y);
+        }
+        // The second window's statusline is the last row of the canvas, not below it.
+        let below = layout.rects(CANVAS)[&4];
+        assert_eq!(text_rect_bottom(&layout, 4), below.max.y - 1);
+    }
+
+    #[test]
+    fn a_window_too_short_to_have_a_statusline_keeps_its_text() {
+        let mut layout = Layout::new();
+        layout.set_chrome(Chrome { statusline: 1, separator: 0 });
+        layout.upsert(1, 2);
+
+        // One row: a statusline here would leave nothing to show.
+        let one_row = layout.text_rect(layout.rects(Size::new(80, 1))[&2]);
+        assert_eq!(1, one_row.max.y - one_row.min.y);
+    }
+
+    fn text_rect_bottom(layout: &Layout, grid: u64) -> u64 {
+        let rect = layout.text_rect(layout.rects(CANVAS)[&grid]);
+        rect.max.y
+    }
+
+    #[test]
+    fn equalize_gives_every_window_the_same_share() {
+        let mut layout = Layout::new();
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Right);
+        layout.split(2, 3, 6, Edge::Right);
+        layout.set_chrome(Chrome { statusline: 0, separator: 1 });
+        // A pane out of proportion, then a request for the sizes back.
+        layout.resize(4, Size::new(60, 24));
+        layout.settle(CANVAS);
+
+        layout.equalize();
+        let rects = layout.rects(CANVAS);
+        let mut widths: Vec<u64> = rects.values().map(|rect| rect.max.x - rect.min.x).collect();
+        widths.sort();
+        assert_eq!(vec![26, 26, 26], widths);
+    }
+
+    #[test]
+    fn resize_gives_a_window_the_cells_it_asked_for() {
+        let mut layout = Layout::new();
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Below);
+        layout.settle(CANVAS);
+
+        // `:resize 8` on the upper window: it takes 8 rows, the other keeps the rest.
+        assert!(layout.resize(2, Size::new(80, 8)));
+        layout.settle(CANVAS);
+        let upper = layout.rects(CANVAS)[&2];
+        assert_eq!(8, upper.max.y - upper.min.y);
+        assert_eq!(CANVAS.height, layout.rects(CANVAS)[&4].max.y);
+    }
+
+    #[test]
+    fn resizing_a_nested_window_moves_its_whole_column() {
+        let mut layout = Layout::new();
+        layout.set_chrome(Chrome { statusline: 0, separator: 1 });
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Right);
+        // The right column holds two stacked windows; the left column one.
+        layout.split(2, 3, 6, Edge::Below);
+        layout.settle(CANVAS);
+
+        // A width belongs to the column split, even for a window nested inside it, so
+        // both rows of the right column move together.
+        assert!(layout.resize(6, Size::new(20, 12)));
+        let rects = layout.rects(CANVAS);
+        assert_eq!(20, rects[&6].max.x - rects[&6].min.x);
+        assert_eq!(20, rects[&4].max.x - rects[&4].min.x, "both rows of the column");
+        assert_eq!(CANVAS.width - 1 - 20, rects[&2].max.x, "the other column gives way");
+    }
+
+    #[test]
+    fn resize_of_an_unknown_window_is_ignored() {
+        let mut layout = Layout::new();
+        layout.upsert(1, 2);
+
+        assert!(!layout.resize(99, Size::new(10, 10)));
+    }
+
+    #[test]
+    fn a_window_moves_to_the_edge_it_asked_for() {
+        let mut layout = Layout::new();
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Right);
+        layout.split(2, 3, 6, Edge::Right);
+        layout.set_chrome(Chrome { statusline: 0, separator: 1 });
+        layout.settle(CANVAS);
+
+        // The middle window goes to the far left.
+        assert!(layout.move_to_edge(4, Edge::Left));
+        let rects = layout.rects(CANVAS);
+        let left = rects[&4];
+        assert_eq!(0, left.min.x);
+        let middle = rects[&2];
+        assert_eq!(left.max.x + 1, middle.min.x, "the separator stays between them");
+        assert_eq!(3, layout.leaves().len(), "no window is lost on the way");
+    }
+
+    #[test]
+    fn moving_the_only_window_nowhere_is_harmless() {
+        let mut layout = Layout::new();
+        layout.upsert(1, 2);
+
+        assert!(!layout.move_to_edge(1, Edge::Left));
+        assert_eq!(1, layout.leaves().len());
+    }
+
+    #[test]
+    fn exchange_swaps_a_window_with_the_next_one() {
+        let mut layout = Layout::new();
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Right);
+        layout.split(2, 3, 6, Edge::Right);
+        layout.settle(CANVAS);
+
+        let before: Vec<u64> = {
+            let mut ordered: Vec<(u64, u64)> =
+                layout.rects(CANVAS).into_iter().map(|(grid, rect)| (rect.min.x, grid)).collect();
+            ordered.sort();
+            ordered.into_iter().map(|(_, grid)| grid).collect()
+        };
+        assert_eq!(vec![2, 4, 6], before);
+
+        assert!(layout.exchange(2, 1));
+        let after: Vec<u64> = {
+            let mut ordered: Vec<(u64, u64)> =
+                layout.rects(CANVAS).into_iter().map(|(grid, rect)| (rect.min.x, grid)).collect();
+            ordered.sort();
+            ordered.into_iter().map(|(_, grid)| grid).collect()
+        };
+        assert_eq!(vec![4, 2, 6], after, "the first two swapped places");
+    }
+
+    #[test]
+    fn rotate_downward_moves_the_first_window_to_the_second_place() {
+        let mut layout = Layout::new();
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Right);
+        layout.split(2, 3, 6, Edge::Right);
+
+        // Direction 0 is `CTRL-W r`, which the server describes as "the first window
+        // becomes the second one" — the same way its own frame turns.
+        assert!(layout.rotate(2, 0, 1));
+        let Some(Node::Split(ref split)) = layout.root else {
+            panic!("expected a split");
+        };
+        let order: Vec<u64> = split
+            .children
+            .iter()
+            .map(|child| match child {
+                Node::Leaf(leaf) => leaf.grid,
+                Node::Split(_) => 0,
+            })
+            .collect();
+        assert_eq!(vec![6, 2, 4], order);
+
+        // The other way puts it back.
+        assert!(layout.rotate(2, 1, 1));
+        let Some(Node::Split(ref split)) = layout.root else {
+            panic!("expected a split");
+        };
+        let order: Vec<u64> = split
+            .children
+            .iter()
+            .map(|child| match child {
+                Node::Leaf(leaf) => leaf.grid,
+                Node::Split(_) => 0,
+            })
+            .collect();
+        assert_eq!(vec![2, 4, 6], order);
+    }
+
+    #[test]
+    fn reshaping_a_lone_window_does_nothing() {
+        let mut layout = Layout::new();
+        layout.upsert(1, 2);
+
+        assert!(!layout.exchange(2, 1));
+        assert!(!layout.rotate(2, 0, 1));
     }
 
     #[test]
@@ -485,10 +1391,9 @@ mod tests {
     #[test]
     fn clearing_forgets_the_set() {
         let mut layout = Layout::new();
-        layout.upsert(leaf(1, 2, 80, 24));
+        layout.upsert(1, 2);
         layout.clear();
 
-        assert!(layout.is_empty());
         assert!(layout.rects(CANVAS).is_empty());
     }
 }

@@ -9,13 +9,10 @@ mod style;
 mod window;
 
 use std::collections::HashMap;
-#[cfg(target_os = "macos")]
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::thread;
-#[cfg(target_os = "macos")]
 use std::time::Duration;
-#[cfg(target_os = "macos")]
 use std::time::Instant;
 
 pub use cursor::Cursor;
@@ -24,6 +21,11 @@ pub use cursor::CursorShape;
 pub use draw_command_batcher::DrawCommandBatcher;
 use intro::IntroMessageExtender;
 use intro::IntroProcessing;
+use layout::Chrome;
+use layout::Edge;
+use layout::Layout;
+use layout::Size;
+use log::debug;
 use log::error;
 use log::trace;
 use log::warn;
@@ -49,13 +51,21 @@ use crate::bridge::GridLineCell;
 use crate::bridge::GuiOption;
 use crate::bridge::MessageKind;
 use crate::bridge::NeovimHandler;
+use crate::bridge::ParallelCommand;
 use crate::bridge::RedrawEvent;
 #[cfg(target_os = "macos")]
 use crate::bridge::ScrollbarWindowMetadata;
 use crate::bridge::StartupMessage;
+use crate::bridge::StatuslineRun;
+use crate::bridge::StatuslineStyle;
 use crate::bridge::StyledContent;
 use crate::bridge::WindowAnchor;
+use crate::bridge::WindowLayoutRequest;
+use crate::bridge::get_active_handler;
+use crate::bridge::send_ui;
+use crate::bridge::unpack_color;
 use crate::clipboard::ClipboardHandle;
+use crate::cmd_line::CmdLineSettings;
 use crate::profiling::tracy_named_frame;
 use crate::profiling::tracy_zone;
 use crate::renderer::DrawCommand;
@@ -162,8 +172,85 @@ impl WindowAnchor {
     }
 }
 
+/// Rows the command line takes at the bottom of the canvas, kept out of the layout.
+///
+/// `'cmdheight'` is what Neovim would use, but the client draws its own chrome: until the
+/// cmdline is drawn from `ext_cmdline` this mirrors the single row Neovim still shows.
+const CMDLINE_ROWS: u64 = 1;
+
+/// Grid ids for the strips this client draws itself.
+///
+/// Neovim hands out grid handles from 1 upwards, so keeping chrome well above that range
+/// keeps the two namespaces apart without having to track allocations.
+const CHROME_GRID_BASE: u64 = 1_000_000;
+
+/// Style ids for the colours this client resolves itself.
+///
+/// Neovim's attribute ids come from `hl_attr_define`; the statusline is drawn from colours
+/// the client looks up, so those styles are registered under ids of their own.
+const CHROME_STYLE_BASE: u64 = 1_000_000_000;
+
+/// Grid ids for separator strips: they belong to no window, so they get their own range.
+const SEPARATOR_GRID_BASE: u64 = 2_000_000;
+
+/// How often `Flush` may ask for fresh statuslines.
+///
+/// The statusline is drawn here, so Neovim never redraws it and never says it changed.
+/// Refreshing on flush, throttled, is what keeps the ruler and mode indicator current
+/// until there is a real dirty signal.
+const STATUSLINE_REFRESH: Duration = Duration::from_millis(100);
+
+/// Turns the colours Neovim reported into the style the renderer draws with.
+fn style_from(statusline: StatuslineStyle) -> Style {
+    let color = |packed: Option<u32>| packed.map(|packed| unpack_color(packed as u64));
+    let mut style = Style::new(Colors::new(
+        color(statusline.fg),
+        color(statusline.bg),
+        color(statusline.special),
+    ));
+    style.bold = statusline.bold;
+    style.italic = statusline.italic;
+    style.strikethrough = statusline.strikethrough;
+    if statusline.underline {
+        style.underline = Some(UnderlineStyle::Underline);
+    }
+    style
+}
+
 pub struct Editor {
     pub windows: HashMap<u64, Window>,
+    /// The window tree, owned by the client when `ext_windows` is on.
+    layout: Layout,
+    ext_windows: bool,
+    /// Extent of the default grid: the canvas the layout tiles.
+    canvas: Size,
+    /// Sizes already reported to Neovim, so an unchanged rectangle is not re-sent.
+    reported_sizes: HashMap<u64, Size>,
+    /// Style of the band behind a statusline, from the `StatusLine` group.
+    statusline_band: StatuslineStyle,
+    /// Style of a separator column, from the `WinSeparator` group.
+    separator_style: StatuslineStyle,
+    /// The character a separator column is filled with.
+    separator_fill: String,
+    /// How many separator strips are currently drawn.
+    separator_strips: usize,
+    /// Style ids this client handed out, so the same colours reuse one id.
+    chrome_styles: HashMap<StatuslineStyle, u64>,
+    next_chrome_style: u64,
+    /// Statusline runs per window, as Neovim last evaluated them.
+    statuslines: HashMap<u64, Vec<StatuslineRun>>,
+    /// Windows whose statusline strip is currently drawn.
+    statusline_strips: HashSet<u64>,
+    /// When the statuslines were last asked for, so `Flush` cannot flood Neovim.
+    statuslines_requested: Option<Instant>,
+    /// Rectangles as of the last `apply_layout`, so a redraw that changes none of them
+    /// stays quiet in the trace log. `win_pos` arrives for every window on every redraw
+    /// and each one re-applies the tree.
+    applied_rects: Option<HashMap<u64, GridRect<u64>>>,
+    /// Grid the cursor is in, which is where a focus move starts from.
+    current_grid: Option<u64>,
+    /// Cursor cell within that grid, used to pick between windows on the same edge.
+    current_cell: (u64, u64),
     pub cursor: Cursor,
     pub defined_styles: HashMap<u64, Arc<Style>>,
     pub mode_list: Vec<CursorMode>,
@@ -200,8 +287,31 @@ impl Editor {
         event_loop_proxy: EventLoopProxy<EventPayload>,
         settings: Arc<Settings>,
     ) -> Self {
+        let ext_windows = settings.get::<CmdLineSettings>().ext_windows;
+        let mut layout = Layout::new();
+        if ext_windows {
+            // A statusline under every window and a separator between panes, both drawn
+            // by this client: Neovim sends no chrome under a client-owned layout.
+            layout.set_chrome(Chrome { statusline: 1, separator: 1 });
+        }
         Editor {
             windows: HashMap::new(),
+            layout,
+            ext_windows,
+            canvas: Size::default(),
+            reported_sizes: HashMap::new(),
+            statusline_band: StatuslineStyle::default(),
+            separator_style: StatuslineStyle::default(),
+            separator_fill: "│".to_string(),
+            separator_strips: 0,
+            chrome_styles: HashMap::new(),
+            next_chrome_style: 0,
+            statuslines: HashMap::new(),
+            statusline_strips: HashSet::new(),
+            statuslines_requested: None,
+            applied_rects: None,
+            current_grid: None,
+            current_cell: (0, 0),
             cursor: Cursor::new(),
             defined_styles: HashMap::new(),
             #[cfg(target_os = "macos")]
@@ -312,6 +422,7 @@ impl Editor {
                 tracy_named_frame!("neovim draw command flush");
                 self.send_cursor_info();
                 self.advance_startup_capture_on_flush();
+                self.refresh_statuslines();
 
                 #[cfg(target_os = "macos")]
                 {
@@ -371,6 +482,10 @@ impl Editor {
             RedrawEvent::Resize { grid, width, height } => {
                 tracy_zone!("EditorResize");
                 self.resize_window(grid, width, height);
+                if grid == BASE_GRID_ID && self.ext_windows {
+                    self.canvas = Size::new(width, height);
+                    self.apply_layout();
+                }
             }
             RedrawEvent::GridLine { grid, row, column_start, cells } => {
                 tracy_zone!("EditorGridLine");
@@ -443,16 +558,26 @@ impl Editor {
                 height,
             } => {
                 tracy_zone!("EditorWindowPosition");
-                self.set_window_position(
-                    grid,
-                    TiledWindowLayout {
-                        window,
-                        rect: GridRect::from_origin_and_size(
-                            (start_column, start_row).into(),
-                            (width, height).into(),
-                        ),
-                    },
-                );
+                if self.ext_windows {
+                    // The position and size are computed from Neovim's frame tree, which
+                    // does not describe this layout: the event only says the window
+                    // exists, and the tree places it.
+                    if !self.layout.upsert(window, grid) {
+                        debug!("win_pos for unplaced window {window} (grid {grid})");
+                    }
+                    self.apply_layout();
+                } else {
+                    self.set_window_position(
+                        grid,
+                        TiledWindowLayout {
+                            window,
+                            rect: GridRect::from_origin_and_size(
+                                (start_column, start_row).into(),
+                                (width, height).into(),
+                            ),
+                        },
+                    );
+                }
             }
             RedrawEvent::WindowFloatPosition {
                 grid,
@@ -488,6 +613,9 @@ impl Editor {
             }
             RedrawEvent::WindowHide { grid } => {
                 tracy_zone!("EditorWindowHide");
+                if self.ext_windows && self.layout.remove(grid) {
+                    self.apply_layout();
+                }
                 let window = self.windows.get_mut(&grid);
                 if let Some(window) = window {
                     window.anchor_info = None;
@@ -563,6 +691,17 @@ impl Editor {
             RedrawEvent::Suspend => {
                 self.send_window_command(WindowCommand::Minimize);
             }
+            RedrawEvent::Statuslines(statuslines) => {
+                self.statusline_band = statuslines.statusline;
+                self.separator_style = statuslines.separator;
+                if !statuslines.fill.is_empty() {
+                    self.separator_fill = statuslines.fill;
+                }
+                for statusline in statuslines.windows {
+                    self.statuslines.insert(statusline.window, statusline.runs);
+                }
+                self.draw_statuslines();
+            }
             RedrawEvent::NeovideSetRedraw(enable) => {
                 for batch in self.draw_command_batcher.set_enabled(enable) {
                     self.send_draw_batch(batch);
@@ -578,10 +717,8 @@ impl Editor {
                 );
             }
             RedrawEvent::WindowLayout(request) => {
-                // Client-owned layout (`ext_windows`). These are hints from Neovim;
-                // the layout engine consumes them once it exists, so for now just make
-                // the protocol observable.
                 trace!("layout request: {request:?}");
+                self.handle_layout_request(request);
             }
             RedrawEvent::NeovideIntroBannerAllowed(allowed) => {
                 self.intro_message_extender.set_sponsor_allowed(
@@ -595,6 +732,9 @@ impl Editor {
     }
 
     fn close_window(&mut self, grid: u64) {
+        if self.ext_windows && self.layout.remove(grid) {
+            self.apply_layout();
+        }
         #[cfg(target_os = "macos")]
         {
             if self.active_editor_grid == Some(grid) {
@@ -630,6 +770,360 @@ impl Editor {
                 window.hide(&mut self.draw_command_batcher);
             }
             self.windows.insert(grid, window);
+        }
+    }
+
+    /// Applies a layout request from Neovim.
+    ///
+    /// Only the requests that change the shape of the tree are handled here. Sizes
+    /// proposed by Neovim (`Resize`, `ResizeEqual`) are hints: they arrive from commands
+    /// like `:resize`, and honouring them means deciding how they map onto the client's
+    /// own proportions, which is a separate step.
+    fn handle_layout_request(&mut self, request: WindowLayoutRequest) {
+        if !self.ext_windows {
+            return;
+        }
+        match request {
+            WindowLayoutRequest::Split { grid2, win2, win1, flags, .. } => {
+                let Some(edge) = Edge::from_flags(flags) else {
+                    warn!("unknown split direction {flags}, rebuilding from the window set");
+                    return;
+                };
+                if !self.layout.split(win1, win2, grid2, edge) {
+                    // The window that was split is not in the tree, so there is no place
+                    // to put the new one. Keep it visible instead of losing it.
+                    warn!("split of window {win1}, which is not in the layout");
+                    self.layout.upsert(win2, grid2);
+                }
+                self.apply_layout();
+            }
+            WindowLayoutRequest::LayoutReset { .. } => {
+                // The visible set was replaced; the windows that follow are a new tree.
+                self.layout.clear();
+            }
+            WindowLayoutRequest::MoveCursor { direction, count } => {
+                if let Some(edge) = Edge::from_flags(direction) {
+                    self.move_focus(edge, count);
+                }
+            }
+            // The server keeps its own frame order and applies these as well, so the
+            // tree mirrors them: drift there would make `CTRL-W w` and the screen
+            // disagree. None of them is a size the client has to invent — `Resize` is
+            // the size the server would have used, and the rest are pure reordering.
+            WindowLayoutRequest::Resize { grid, width, height, .. } => {
+                if self.layout.resize(grid, Size::new(width, height)) {
+                    self.apply_layout();
+                }
+            }
+            WindowLayoutRequest::ResizeEqual => {
+                self.layout.equalize();
+                self.apply_layout();
+            }
+            WindowLayoutRequest::Move { grid, flags, .. } => {
+                if let Some(edge) = Edge::from_flags(flags)
+                    && self.layout.move_to_edge(grid, edge)
+                {
+                    self.apply_layout();
+                }
+            }
+            WindowLayoutRequest::Exchange { grid, count, .. } => {
+                if self.layout.exchange(grid, count) {
+                    self.apply_layout();
+                }
+            }
+            WindowLayoutRequest::Rotate { grid, direction, count, .. } => {
+                if self.layout.rotate(grid, direction, count) {
+                    self.apply_layout();
+                }
+            }
+        }
+    }
+
+    /// Moves the focus one window over, the way `CTRL-W` navigation asks.
+    ///
+    /// Neovim reports the movement instead of performing it: under a client-owned layout
+    /// its own neighbour search works on a frame tree that does not describe the screen.
+    /// So the tree picks the window whose rectangle is entered, and Neovim is told about
+    /// it with `nvim_set_current_win()`, which keeps autocommands in step.
+    fn move_focus(&mut self, edge: Edge, count: u64) {
+        let Some(from) = self.current_grid else {
+            return;
+        };
+        // The cursor is what decides between windows on the same edge, so pass it along
+        // in canvas cells rather than grid cells.
+        let origin = self
+            .layout
+            .rects(self.layout_canvas())
+            .get(&from)
+            .map(|rect| (rect.min.x, rect.min.y))
+            .unwrap_or((0, 0));
+        let cursor = (origin.0 + self.current_cell.0, origin.1 + self.current_cell.1);
+        let Some(window) = self.layout.neighbor(self.layout_canvas(), from, edge, count, cursor)
+        else {
+            return;
+        };
+        let Some(handler) = get_active_handler() else {
+            return;
+        };
+        send_ui(ParallelCommand::SetCurrentWindow { window }, &handler);
+    }
+
+    /// The area windows are laid out in: the canvas minus the rows kept for the command
+    /// line.
+    ///
+    /// Neovim still draws the command line (into the message grid) at the bottom of the
+    /// canvas, so those rows are not the layout's to fill. Once the cmdline is drawn from
+    /// `ext_cmdline` this stays the same; only the drawing changes hands.
+    fn layout_canvas(&self) -> Size {
+        Size::new(self.canvas.width, self.canvas.height.saturating_sub(CMDLINE_ROWS))
+    }
+
+    /// Places every window from the tree, and tells Neovim the sizes it chose.
+    ///
+    /// This is the point where the client, not the server, decides the layout: the
+    /// rectangles come from [`Layout::settle`], and each one is reported back with
+    /// `nvim_ui_try_resize_grid` so that the server's idea of the size agrees with what
+    /// is drawn. Only the text area is reported — the statusline row below each window
+    /// belongs to the client — and sizes that were already reported are not sent again.
+    fn apply_layout(&mut self) {
+        let canvas = self.layout_canvas();
+        if canvas.width == 0 || canvas.height == 0 {
+            return;
+        }
+
+        let rects = self.layout.settle(canvas);
+        let leaves = self.layout.leaves();
+        if self.applied_rects.as_ref() != Some(&rects) {
+            trace!("apply_layout canvas={canvas:?} leaves={leaves:?} rects={rects:?}");
+            self.applied_rects = Some(rects.clone());
+        }
+        for leaf in leaves {
+            let Some(area) = rects.get(&leaf.grid) else {
+                continue;
+            };
+            let text = self.layout.text_rect(*area);
+            self.set_window_position(
+                leaf.grid,
+                TiledWindowLayout { window: leaf.window, rect: text },
+            );
+
+            let size = Size::new(text.max.x - text.min.x, text.max.y - text.min.y);
+            if size.width == 0 || size.height == 0 {
+                continue;
+            }
+            if self.reported_sizes.get(&leaf.grid) == Some(&size) {
+                continue;
+            }
+            self.reported_sizes.insert(leaf.grid, size);
+            if let Some(handler) = get_active_handler() {
+                send_ui(
+                    ParallelCommand::ResizeWindow {
+                        grid: leaf.grid,
+                        width: size.width,
+                        height: size.height,
+                    },
+                    &handler,
+                );
+            }
+        }
+
+        // The strips hang off the same rectangles, so they are refreshed whenever the
+        // layout is: the text is asked for, the band is drawn from what is cached.
+        self.request_statuslines();
+        self.draw_statuslines();
+    }
+
+    /// Asks Neovim for the statuslines of the current windows, unless they were just
+    /// asked for.
+    fn refresh_statuslines(&mut self) {
+        if !self.ext_windows {
+            return;
+        }
+        if self.statuslines_requested.is_some_and(|at| at.elapsed() < STATUSLINE_REFRESH) {
+            return;
+        }
+        self.request_statuslines();
+    }
+
+    /// Asks Neovim for the statuslines of the current windows.
+    fn request_statuslines(&mut self) {
+        if !self.ext_windows {
+            return;
+        }
+        let windows: Vec<u64> = self.layout.leaves().iter().map(|leaf| leaf.window).collect();
+        if windows.is_empty() {
+            return;
+        }
+        let Some(handler) = get_active_handler() else {
+            return;
+        };
+        self.statuslines_requested = Some(Instant::now());
+        send_ui(ParallelCommand::Statuslines { windows }, &handler);
+    }
+
+    /// Draws a statusline strip under every window, filling the row the tree kept for it.
+    ///
+    /// Neovim sends no statusline rows under a client-owned layout, so the text, its
+    /// highlights and the band behind it are all drawn here.
+    fn draw_statuslines(&mut self) {
+        if !self.ext_windows || self.canvas.width == 0 {
+            return;
+        }
+        if self.statuslines.is_empty() {
+            // Nothing has been asked for yet, or the reply has not arrived.
+            return;
+        }
+
+        let band = self.style_id(self.statusline_band);
+
+        let canvas = self.layout_canvas();
+        let rects = self.layout.rects(canvas);
+        let leaves = self.layout.leaves();
+        let mut drawn = HashSet::new();
+
+        for leaf in &leaves {
+            let Some(area) = rects.get(&leaf.grid).copied() else {
+                continue;
+            };
+            let text = self.layout.text_rect(area);
+            // No row was kept: the window is too short to have a statusline.
+            if text.max.y >= area.max.y {
+                continue;
+            }
+            let width = text.max.x - text.min.x;
+            let height = area.max.y - text.max.y;
+            if width == 0 {
+                continue;
+            }
+
+            let rect = GridRect::from_origin_and_size(
+                (text.min.x, text.max.y).into(),
+                (width, height).into(),
+            );
+            let grid = CHROME_GRID_BASE + leaf.window;
+            drawn.insert(leaf.window);
+
+            self.set_chrome_position(grid, rect);
+            let runs = self.statuslines.get(&leaf.window).cloned().unwrap_or_default();
+            let mut cells = Vec::new();
+            let mut column = 0;
+            for run in &runs {
+                let style = self.style_id(run.style);
+                for character in run.text.chars() {
+                    if column >= width {
+                        break;
+                    }
+                    cells.push(GridLineCell {
+                        text: character.to_string(),
+                        highlight_id: Some(style),
+                        repeat: None,
+                    });
+                    column += 1;
+                }
+            }
+            if column < width {
+                // Paint the rest of the band, so the strip reads as a bar and not as a
+                // few characters floating over the buffer background.
+                cells.push(GridLineCell {
+                    text: " ".to_string(),
+                    highlight_id: Some(band),
+                    repeat: Some(width - column),
+                });
+            }
+            if let Some(strip) = self.windows.get_mut(&grid) {
+                for row in 0..height {
+                    strip.draw_grid_line(
+                        &mut self.draw_command_batcher,
+                        row,
+                        0,
+                        cells.clone(),
+                        &self.defined_styles,
+                    );
+                }
+            }
+        }
+
+        let stale: Vec<u64> = self.statusline_strips.difference(&drawn).copied().collect();
+        for window in stale {
+            let grid = CHROME_GRID_BASE + window;
+            if let Some(strip) = self.windows.remove(&grid) {
+                strip.close(&mut self.draw_command_batcher);
+            }
+        }
+        self.statusline_strips = drawn;
+        self.statuslines.retain(|window, _| self.layout.holds(*window));
+        self.draw_separators();
+    }
+
+    /// Fills the cells kept between side-by-side panes with the vertical separator.
+    fn draw_separators(&mut self) {
+        let canvas = self.layout_canvas();
+        let separators = self.layout.separator_rects(canvas);
+        let style = self.style_id(self.separator_style);
+
+        for (index, rect) in separators.iter().enumerate() {
+            let grid = SEPARATOR_GRID_BASE + index as u64;
+            self.set_chrome_position(grid, *rect);
+            let height = rect.max.y - rect.min.y;
+            let width = rect.max.x - rect.min.x;
+            // A separator is a column, not a line: one cell per row.
+            let cell = GridLineCell {
+                text: self.separator_fill.clone(),
+                highlight_id: Some(style),
+                repeat: Some(width),
+            };
+            if let Some(strip) = self.windows.get_mut(&grid) {
+                for row in 0..height {
+                    strip.draw_grid_line(
+                        &mut self.draw_command_batcher,
+                        row,
+                        0,
+                        vec![cell.clone()],
+                        &self.defined_styles,
+                    );
+                }
+            }
+        }
+
+        // Separators that are no longer between anything are closed.
+        for index in separators.len()..self.separator_strips {
+            let grid = SEPARATOR_GRID_BASE + index as u64;
+            if let Some(strip) = self.windows.remove(&grid) {
+                strip.close(&mut self.draw_command_batcher);
+            }
+        }
+        self.separator_strips = separators.len();
+    }
+
+    /// The style id for a set of statusline colours, registering it the first time.
+    fn style_id(&mut self, style: StatuslineStyle) -> u64 {
+        if let Some(id) = self.chrome_styles.get(&style) {
+            return *id;
+        }
+        let id = CHROME_STYLE_BASE + self.next_chrome_style;
+        self.next_chrome_style += 1;
+        self.defined_styles.insert(id, Arc::new(style_from(style)));
+        self.chrome_styles.insert(style, id);
+        id
+    }
+
+    /// Places a strip this client draws: it owns the grid, so it sets the size too.
+    fn set_chrome_position(&mut self, grid: u64, rect: GridRect<u64>) {
+        let size = rect.size();
+        let size = (size.width, size.height);
+        let position = (rect.min.x as f64, rect.min.y as f64);
+        if let Some(strip) = self.windows.get_mut(&grid) {
+            strip.position(&mut self.draw_command_batcher, None, size, position);
+        } else {
+            let strip = Window::new(
+                grid,
+                WindowType::Chrome,
+                None,
+                position,
+                size,
+                &mut self.draw_command_batcher,
+            );
+            self.windows.insert(grid, strip);
         }
     }
 
@@ -786,6 +1280,10 @@ impl Editor {
     }
 
     fn set_cursor_position(&mut self, grid: u64, grid_left: u64, grid_top: u64) {
+        if self.ext_windows && self.layout.window(grid).is_some() {
+            self.current_grid = Some(grid);
+            self.current_cell = (grid_left, grid_top);
+        }
         let mut window = self.windows.get_mut(&grid);
         if let Some(window) = &mut window
             && let Some(anchor) = window.anchor_info.as_mut()
@@ -1471,5 +1969,42 @@ fn window_theme_for_background(background_color: Option<Color4f>) -> Option<Them
     match background_color.unwrap() {
         color if is_light_color(&color) => Some(Theme::Light),
         _ => Some(Theme::Dark),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statusline_colors_become_a_render_style() {
+        let style = style_from(StatuslineStyle {
+            fg: Some(0xff0000),
+            bg: Some(0x00ff00),
+            special: None,
+            bold: true,
+            italic: false,
+            underline: true,
+            strikethrough: false,
+        });
+
+        let foreground = style.colors.foreground.expect("the foreground is set");
+        assert_eq!((1.0, 0.0, 0.0), (foreground.r, foreground.g, foreground.b));
+        let background = style.colors.background.expect("the background is set");
+        assert_eq!((0.0, 1.0, 0.0), (background.r, background.g, background.b));
+        assert_eq!(None, style.colors.special);
+        assert!(style.bold);
+        assert!(!style.italic);
+        assert_eq!(Some(UnderlineStyle::Underline), style.underline);
+    }
+
+    #[test]
+    fn a_statusline_style_without_colors_keeps_the_defaults() {
+        let style = style_from(StatuslineStyle::default());
+
+        assert!(style.colors.foreground.is_none());
+        assert!(style.colors.background.is_none());
+        assert!(!style.bold);
+        assert_eq!(None, style.underline);
     }
 }

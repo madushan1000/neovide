@@ -8,6 +8,7 @@ use log::debug;
 use log::warn;
 use rmpv::Value;
 use rmpv::decode::read_value;
+use serde::Deserialize;
 use skia_safe::Color4f;
 use strum::AsRefStr;
 
@@ -203,6 +204,52 @@ pub enum WindowLayoutRequest {
     MoveCursor { direction: u64, count: u64 },
     /// The visible window set was replaced (a tabpage change).
     LayoutReset { tabpage: u64 },
+}
+
+/// A statusline the client asked Neovim to evaluate, split into styled runs.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Statusline {
+    pub window: u64,
+    pub runs: Vec<StatuslineRun>,
+}
+
+/// A run of statusline text sharing one style.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct StatuslineRun {
+    pub text: String,
+    pub style: StatuslineStyle,
+}
+
+/// How one run of a statusline is drawn.
+///
+/// This is deliberately not a highlight id: the client draws the statusline itself, so it
+/// needs the colours, not an id it may have no attribute definition for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Deserialize)]
+pub struct StatuslineStyle {
+    /// Packed `0xRRGGBB`, or `None` for the default.
+    pub fg: Option<u32>,
+    pub bg: Option<u32>,
+    pub special: Option<u32>,
+    #[serde(default)]
+    pub bold: bool,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default)]
+    pub underline: bool,
+    #[serde(default)]
+    pub strikethrough: bool,
+}
+
+/// The reply to a request for the chrome a client-owned layout has to draw.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Statuslines {
+    /// Style of the band behind a statusline, from the `StatusLine` group.
+    pub statusline: StatuslineStyle,
+    /// Style of the vertical separator, from the `WinSeparator` group.
+    pub separator: StatuslineStyle,
+    /// The character to fill a separator column with, from `'fillchars'`.
+    pub fill: String,
+    pub windows: Vec<Statusline>,
 }
 
 #[derive(Clone, Debug, AsRefStr)]
@@ -506,6 +553,9 @@ pub enum RedrawEvent {
     NeovimSessionStarted,
     StartupMessageUiRestored,
     NeovideSetRedraw(bool),
+    /// The statuslines the client asked for, in reply to
+    /// [`crate::bridge::ParallelCommand::Statuslines`].
+    Statuslines(Statuslines),
     #[cfg(target_os = "macos")]
     ScrollbarWindow {
         window: u64,
@@ -522,7 +572,7 @@ pub struct ScrollbarWindowMetadata {
     pub eligible: bool,
 }
 
-fn unpack_color(packed_color: u64) -> Color4f {
+pub(crate) fn unpack_color(packed_color: u64) -> Color4f {
     let packed_color = packed_color as u32;
     let r = ((packed_color & 0x00ff_0000) >> 16) as f32;
     let g = ((packed_color & 0xff00) >> 8) as f32;
