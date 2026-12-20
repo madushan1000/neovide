@@ -916,6 +916,8 @@ impl WinitWindowWrapper {
         let tab_shortcut =
             !shortcut_handling.keyboard_consumed && self.handle_tab_shortcut(window_id, event);
 
+        self.dismiss_message_history(event);
+
         let route = self.views.get_mut(&window_id)?;
         let neovim_handler = &route.window.neovim_handler;
 
@@ -942,6 +944,31 @@ impl WinitWindowWrapper {
         }
 
         Some(mouse_result.overlay_event)
+    }
+
+    /// Tells the editor the user did something, since doing something ends `:messages`.
+    ///
+    /// Under `ext_messages` Neovim sends the history and moves on: no hit-enter prompt asks
+    /// for the key that would dismiss it in a terminal. The client shows the history itself,
+    /// so the next thing the user does is what takes it down — and that key or click is still
+    /// Neovim's, because it is not the client's to eat when nothing was waiting for it.
+    fn dismiss_message_history(&mut self, event: &WindowEvent) {
+        if !self.settings.get::<CmdLineSettings>().ext_windows {
+            return;
+        }
+        let user_did_something = match event {
+            WindowEvent::KeyboardInput { event: key_event, is_synthetic: false, .. } => {
+                key_event.state == ElementState::Pressed
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, .. } => true,
+            _ => false,
+        };
+        if !user_did_something {
+            return;
+        }
+        if let Some(session) = self.session.as_ref() {
+            session.commands.send(EditorCommand::DismissMessages);
+        }
     }
 
     /// Turns the keys a tab strip deserves into commands, when the client owns the layout.

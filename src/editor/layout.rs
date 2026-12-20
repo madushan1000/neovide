@@ -409,23 +409,32 @@ impl Layout {
     /// Gives the child at `index` of the split at `path` the cells it should have, handing
     /// the difference to its siblings in the proportions they already had.
     ///
-    /// This is the operation behind both a resize request and a dragged separator: one
-    /// names a window, the other names the child a gutter sits after.
+    /// This is the operation behind both a resize request and a dragged separator: one names
+    /// a window, the other names the child a gutter sits after. A request comes with
+    /// Neovim's own floors behind it and asks for `1`; a drag arrives as fast as the pointer
+    /// moves and asks for a floor of its own, since otherwise one flick hands a pane the
+    /// whole window and leaves the other too narrow to read.
     /// @return whether the split was found
-    pub fn resize_child(&mut self, path: &[usize], index: usize, requested: u64) -> bool {
+    pub fn resize_child(
+        &mut self,
+        path: &[usize],
+        index: usize,
+        requested: u64,
+        floor: u64,
+    ) -> bool {
         let Some(axis) =
             self.root.as_ref().and_then(|root| split_at_ref(root, path)).map(|s| s.axis)
         else {
             return false;
         };
-        self.resize_child_along(path, index, axis, requested)
+        self.resize_child_along(path, index, axis, requested, floor.max(1))
     }
 
     fn resize_axis(&mut self, grid: u64, axis: Axis, requested: u64) -> bool {
         let Some((path, index)) = self.axis_split_for(grid, axis) else {
             return false;
         };
-        self.resize_child_along(&path, index, axis, requested)
+        self.resize_child_along(&path, index, axis, requested, 1)
     }
 
     fn resize_child_along(
@@ -434,6 +443,7 @@ impl Layout {
         index: usize,
         axis: Axis,
         requested: u64,
+        floor: u64,
     ) -> bool {
         let Some(root) = self.root.as_mut() else {
             return false;
@@ -459,17 +469,36 @@ impl Layout {
             .sum::<u64>()
             .max(1);
 
-        // One cell is left for each of the other children, so nothing is squeezed out.
-        let requested = requested.clamp(1, available.saturating_sub(gaps).max(1));
+        let count = split.children.len() as u64;
+        // `floor` cells are left for every child, which is one each when the split cannot
+        // afford the floor it was asked for.
+        let floor = floor.min(available / count.max(1)).max(1);
+        let ceiling = available.saturating_sub(floor.saturating_mul(count - 1));
+        let requested =
+            requested.clamp(floor, ceiling.min(available.saturating_sub(gaps).max(1)).max(floor));
         let room = available.saturating_sub(requested);
         // The window's own share, and each sibling scaled by one common factor so they
         // keep the proportions they had.
         scale_subtree(&mut split.children[index], axis, requested, current);
+        if floor == 1 {
+            for other in 0..split.children.len() {
+                if other == index {
+                    continue;
+                }
+                scale_subtree(&mut split.children[other], axis, room, others);
+            }
+            return true;
+        }
+        // Each sibling keeps its floor and shares out what is left over in the proportion it
+        // had, so a lopsided split cannot starve the small child of the floor.
+        let spare = room.saturating_sub(floor.saturating_mul(count - 1));
         for other in 0..split.children.len() {
             if other == index {
                 continue;
             }
-            scale_subtree(&mut split.children[other], axis, room, others);
+            let share = spare.saturating_mul(weights[other]) / others;
+            let target = share.saturating_add(floor);
+            scale_subtree(&mut split.children[other], axis, target, weights[other].max(1));
         }
         true
     }
@@ -1183,7 +1212,7 @@ mod tests {
         layout.settle(CANVAS);
 
         // Three rows taller for the upper window, taken from the one below.
-        assert!(layout.resize_child(&[], 0, 15));
+        assert!(layout.resize_child(&[], 0, 15, 1));
         assert_eq!((0, 0, 80, 15), rect(&layout, CANVAS, 2));
         assert_eq!((0, 15, 80, 9), rect(&layout, CANVAS, 4));
         // The gutter followed the boundary down.
@@ -1197,7 +1226,7 @@ mod tests {
         layout.split(1, 2, 4, Edge::Below);
         layout.settle(CANVAS);
 
-        assert!(layout.resize_child(&[], 0, 400));
+        assert!(layout.resize_child(&[], 0, 400, 1));
         assert_eq!(23, rect(&layout, CANVAS, 2).3);
         assert_eq!(1, rect(&layout, CANVAS, 4).3);
     }
@@ -1225,7 +1254,7 @@ mod tests {
         layout.settle(CANVAS);
 
         // Three cells wider, and the sibling gives them up.
-        assert!(layout.resize_child(&[], 0, 42));
+        assert!(layout.resize_child(&[], 0, 42, 1));
         let first = rect(&layout, CANVAS, 2);
         let second = rect(&layout, CANVAS, 4);
         assert_eq!(42, first.2);
@@ -1243,11 +1272,65 @@ mod tests {
         layout.settle(CANVAS);
 
         // Well past the right edge: the other two keep a cell each rather than vanishing.
-        assert!(layout.resize_child(&[], 0, 500));
+        assert!(layout.resize_child(&[], 0, 500, 1));
         let widths: Vec<u64> =
             [2, 4, 6].iter().map(|grid| rect(&layout, CANVAS, *grid).2).collect();
         assert_eq!(76, widths[0]);
         assert!(widths[1] >= 1 && widths[2] >= 1);
+    }
+
+    #[test]
+    fn a_dragged_gutter_leaves_every_child_its_floor() {
+        let mut layout = with_separators();
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Right);
+        layout.settle(CANVAS);
+
+        // Past the left edge: the child the gutter sits after stops at its floor and the
+        // sibling keeps everything it had, where a request would have taken it to one cell.
+        assert!(layout.resize_child(&[], 0, 1, 8));
+        let widths: Vec<u64> = [2, 4].iter().map(|grid| rect(&layout, CANVAS, *grid).2).collect();
+        assert_eq!(vec![8, 71], widths);
+
+        // And past the right edge, the sibling that gives cells away keeps its floor.
+        assert!(layout.resize_child(&[], 0, 500, 8));
+        let widths: Vec<u64> = [2, 4].iter().map(|grid| rect(&layout, CANVAS, *grid).2).collect();
+        assert_eq!(vec![71, 8], widths);
+    }
+
+    #[test]
+    fn a_dragged_gutter_leaves_a_lopsided_split_the_same_floor() {
+        let mut layout = with_separators();
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Right);
+        layout.split(1, 4, 6, Edge::Right);
+        layout.settle(CANVAS);
+        // One wide child and two narrow ones: scaling what is left by proportion alone would
+        // leave the narrow ones with a cell each.
+        assert!(layout.resize_child(&[], 0, 70, 1));
+
+        assert!(layout.resize_child(&[], 0, 1, 8));
+        let widths: Vec<u64> =
+            [2, 4, 6].iter().map(|grid| rect(&layout, CANVAS, *grid).2).collect();
+        assert_eq!(8, widths[0]);
+        assert!(widths[1] >= 8 && widths[2] >= 8, "{widths:?}");
+        // Two separator columns taken out of the eighty, as before the drag.
+        assert_eq!(78, widths.iter().sum::<u64>());
+    }
+
+    #[test]
+    fn a_dragged_gutter_takes_the_largest_floor_the_split_can_afford() {
+        let mut layout = with_separators();
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Right);
+        let narrow = Size { width: 12, height: 24 };
+        layout.settle(narrow);
+
+        // Twelve columns cannot hold two eight-cell floors, so the floor is what they can
+        // hold between them rather than one cell for the dragged child.
+        assert!(layout.resize_child(&[], 0, 1, 8));
+        let widths: Vec<u64> = [2, 4].iter().map(|grid| rect(&layout, narrow, *grid).2).collect();
+        assert_eq!(vec![5, 6], widths);
     }
 
     #[test]
@@ -1256,9 +1339,9 @@ mod tests {
         layout.upsert(1, 2);
         layout.settle(CANVAS);
 
-        assert!(!layout.resize_child(&[], 0, 10));
+        assert!(!layout.resize_child(&[], 0, 10, 1));
         // A window is not a split: there is nothing there to divide.
-        assert!(!layout.resize_child(&[0], 0, 10));
+        assert!(!layout.resize_child(&[0], 0, 10, 1));
     }
 
     #[test]

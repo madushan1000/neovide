@@ -76,6 +76,17 @@ pub struct GridLineCell {
 
 pub type StyledContent = Vec<(u64, String)>;
 
+/// Neovim's name for a message it updates in place.
+///
+/// `msg_show` carries one, and a message arriving under a name already on screen replaces
+/// that one rather than being shown again — which is how a progress message reports itself
+/// without printing a line per update. Either an integer or a string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MessageId {
+    Integer(i64),
+    Text(String),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MessageKind {
     Unknown,
@@ -584,6 +595,8 @@ pub enum RedrawEvent {
         content: StyledContent,
         replace_last: bool,
         append: bool,
+        /// Present when the message replaces one already showing under the same name.
+        id: Option<MessageId>,
     },
     MessageClear,
     #[allow(unused)]
@@ -600,7 +613,8 @@ pub enum RedrawEvent {
     },
     #[allow(unused)]
     MessageHistoryShow {
-        entries: Vec<(MessageKind, StyledContent)>,
+        /// `append` continues the line before, as it does for `msg_show`.
+        entries: Vec<(MessageKind, StyledContent, bool)>,
     },
     Suspend,
     NeovimSessionStarted,
@@ -1323,7 +1337,7 @@ fn parse_cmdline_block_append(cmdline_block_append_arguments: Vec<Value>) -> Res
 }
 
 fn parse_msg_show(msg_show_arguments: Vec<Value>) -> Result<RedrawEvent> {
-    let ([kind, content, replace_last], [_history, append, _id, _trigger]) =
+    let ([kind, content, replace_last], [_history, append, id, _trigger]) =
         extract_values_with_optional(msg_show_arguments)?;
 
     Ok(RedrawEvent::MessageShow {
@@ -1331,7 +1345,17 @@ fn parse_msg_show(msg_show_arguments: Vec<Value>) -> Result<RedrawEvent> {
         content: parse_styled_content(content)?,
         replace_last: parse_bool(replace_last)?,
         append: append.map(parse_bool).transpose()?.unwrap_or(false),
+        id: id.and_then(parse_message_id),
     })
+}
+
+/// The name a message updates itself under, or `None` when it has none worth having.
+fn parse_message_id(id: Value) -> Option<MessageId> {
+    match id {
+        Value::Integer(id) => Some(MessageId::Integer(id.as_i64()?)),
+        Value::String(id) => Some(MessageId::Text(id.into_str()?)),
+        _ => None,
+    }
 }
 
 fn parse_msg_showmode(msg_showmode_arguments: Vec<Value>) -> Result<RedrawEvent> {
@@ -1352,10 +1376,14 @@ fn parse_msg_ruler(msg_ruler_arguments: Vec<Value>) -> Result<RedrawEvent> {
     Ok(RedrawEvent::MessageRuler { content: parse_styled_content(content)? })
 }
 
-fn parse_msg_history_entry(entry: Value) -> Result<(MessageKind, StyledContent)> {
-    let [kind, content] = extract_values(parse_array(entry)?)?;
+fn parse_msg_history_entry(entry: Value) -> Result<(MessageKind, StyledContent, bool)> {
+    let ([kind, content], [append]) = extract_values_with_optional(parse_array(entry)?)?;
 
-    Ok((MessageKind::parse(&parse_string(kind)?), parse_styled_content(content)?))
+    Ok((
+        MessageKind::parse(&parse_string(kind)?),
+        parse_styled_content(content)?,
+        append.map(parse_bool).transpose()?.unwrap_or(false),
+    ))
 }
 
 fn parse_msg_history_show(msg_history_show_arguments: Vec<Value>) -> Result<RedrawEvent> {

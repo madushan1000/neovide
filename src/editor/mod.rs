@@ -226,6 +226,21 @@ pub(crate) const SEPARATOR_GRID_BASE: u64 = 1 << 41;
 /// How many ids one canvas's separators take, so two canvases cannot collide.
 const SEPARATOR_STRIDE: u64 = 1_000;
 
+/// Fewest columns a pane keeps when a separator is dragged past it.
+///
+/// A drag is the pointer's to make, so nothing else limits it: without a floor one flick
+/// leaves a pane too narrow to read. Eight cells is room for a gutter column, a couple of
+/// digits of line number and a word — the smallest pane that still says what it is.
+const MIN_DRAG_COLUMNS: u64 = 8;
+
+/// Fewest rows a pane keeps when a statusline is dragged past it.
+///
+/// Rows are counted the way the tree counts a child, which is the pane's own chrome as well
+/// as its text: the row its tab strip is drawn in, two rows of text, and the row its
+/// statusline is drawn in. Two rows of text is what still shows a line and the one after it,
+/// which is the least that reads as a pane rather than a strip.
+const MIN_DRAG_ROWS: u64 = 4;
+
 /// Grid ids for the row the command line is drawn in: one strip per canvas.
 const CMDLINE_GRID_BASE: u64 = 1 << 42;
 
@@ -408,6 +423,11 @@ pub enum EditorCommand {
     MergeCanvas { from: u64, into: u64 },
     /// The OS window showing `canvas` got the focus, so a window on it should be current.
     FocusCanvas { canvas: u64 },
+    /// The user is done reading: take the history down if that is what is showing.
+    ///
+    /// `:messages` has no hit-enter prompt under `ext_messages`, so a key press is what says
+    /// the reading is over. Every key press asks; only a pager listens.
+    DismissMessages,
 }
 
 /// What the editor thread reads: Neovim's redraw stream, and commands from the client.
@@ -854,12 +874,7 @@ impl Editor {
                     ));
                 }
 
-                if let Some(batch) = self.draw_command_batcher.finish_batch() {
-                    self.send_draw_batch(batch);
-                    // A strip retired in this batch was cleared by it: the window that drew
-                    // those pixels can be closed now, a batch later than the clear.
-                    self.close_retired_strips();
-                }
+                self.flush_draw_batch();
 
                 #[cfg(target_os = "macos")]
                 self.maybe_flash_match_paren_from_cache();
@@ -1070,13 +1085,13 @@ impl Editor {
                 tracy_zone!("EditorMessageSetPosition");
                 self.set_message_position(grid, row, scrolled, z_index, comp_index)
             }
-            RedrawEvent::MessageShow { kind, content, replace_last, append } => {
+            RedrawEvent::MessageShow { kind, content, replace_last, append, id } => {
                 tracy_zone!("EditorMessageShow");
                 if self.ext_windows {
                     trace!(
-                        "msg_show kind={kind:?} replace_last={replace_last} append={append} content={content:?}"
+                        "msg_show kind={kind:?} replace_last={replace_last} append={append} id={id:?}"
                     );
-                    self.messages.show(kind, content, replace_last, append);
+                    self.messages.show(kind, content, replace_last, append, id);
                     self.draw_messages();
                 } else {
                     self.handle_startup_message(kind, content, replace_last, append);
@@ -1095,11 +1110,13 @@ impl Editor {
                 // The statusline strips already show the mode and the position, so drawing
                 // these would put the same information on screen twice.
             }
-            RedrawEvent::MessageHistoryShow { .. } => {
+            RedrawEvent::MessageHistoryShow { entries } => {
                 tracy_zone!("EditorMessageHistory");
-                // A pager for `:messages`. Until there is one, the band shows the tail of
-                // whatever Neovim wanted the user to read, which is what a hit-enter
-                // prompt needs anyway.
+                if self.ext_windows {
+                    trace!("msg_history_show entries {}", entries.len());
+                    self.messages.history(entries);
+                    self.draw_messages();
+                }
             }
             RedrawEvent::CommandLineShow {
                 content,
@@ -1751,6 +1768,16 @@ impl Editor {
                 }
                 self.drop_canvas(from);
                 self.apply_layout();
+            }
+            EditorCommand::DismissMessages => {
+                if self.ext_windows && self.messages.paging() {
+                    self.messages.clear();
+                    self.draw_messages();
+                    // No redraw follows a dismissal: nothing changed on Neovim's side, so
+                    // the batch that clears the band has to be sent from here or the
+                    // history stays on screen.
+                    self.flush_draw_batch();
+                }
             }
         }
     }
@@ -2635,14 +2662,16 @@ impl Editor {
             return;
         }
 
-        let rows = MESSAGE_ROWS.min(canvas.height) as usize;
-        let lines: Vec<StyledContent> = self.messages.visible(rows).into_iter().cloned().collect();
-
         let width = canvas.width;
         // The last row of the layout is the statusline of the bottom window, and the row
         // after it the footer: a message band sits above both, so what the client draws
         // as chrome stays where it is. Neovim's own message area would overwrite them.
         let bottom = canvas.height.saturating_sub(1).max(1);
+        // `:messages` is read, not glanced at, so the pager takes every row it can and the
+        // tail of the history fills them from the bottom up, where the newest lines are.
+        let rows = if self.messages.paging() { bottom } else { MESSAGE_ROWS.min(bottom) } as usize;
+        let lines: Vec<StyledContent> = self.messages.visible(rows).into_iter().cloned().collect();
+
         let height = (lines.len() as u64).min(bottom);
         let rect =
             GridRect::from_origin_and_size((0, bottom - height).into(), (width, height).into());
@@ -2761,8 +2790,16 @@ impl Editor {
                 };
                 let start = i64::try_from(drag.start_size).unwrap_or(i64::MAX);
                 let requested = (start + travel).max(1) as u64;
+                let floor = match drag.axis {
+                    Axis::Columns => MIN_DRAG_COLUMNS,
+                    Axis::Rows => MIN_DRAG_ROWS,
+                };
                 let canvas = self.canvas_id_of(self.current_grid.unwrap_or_default());
-                if self.canvas_mut(canvas).layout.resize_child(&drag.path, drag.index, requested) {
+                if self
+                    .canvas_mut(canvas)
+                    .layout
+                    .resize_child(&drag.path, drag.index, requested, floor)
+                {
                     self.apply_layout();
                 }
             }
@@ -2911,6 +2948,18 @@ impl Editor {
     }
 
     /// Closes the strips whose cells were painted blank in the batch before.
+    /// Sends what is queued, then closes any strip this batch retired.
+    ///
+    /// A strip's pixels are cleared by the batch that draws over them and its window is
+    /// closed one batch later, so something that retires a strip outside a redraw has to
+    /// finish a batch of its own or the clear never leaves.
+    fn flush_draw_batch(&mut self) {
+        if let Some(batch) = self.draw_command_batcher.finish_batch() {
+            self.send_draw_batch(batch);
+            self.close_retired_strips();
+        }
+    }
+
     fn close_retired_strips(&mut self) {
         for (grid, canvas) in std::mem::take(&mut self.chrome_closing) {
             self.send_canvas_batch(
