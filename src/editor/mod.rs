@@ -29,6 +29,8 @@ use layout::Axis;
 use layout::Chrome;
 use layout::Edge;
 use layout::Layout;
+use layout::Leaf;
+use layout::Node;
 pub use layout::Size;
 use log::debug;
 use log::error;
@@ -383,6 +385,17 @@ fn style_from(statusline: StatuslineStyle) -> Style {
 /// The canvas a session starts with: the one OS window showing the layout.
 pub(crate) const DEFAULT_CANVAS: u64 = 0;
 
+/// The tabpage a session starts on. Neovim's handles start at one.
+const FIRST_TABPAGE: u64 = 1;
+
+/// How many tabpages this client keeps the shape of after leaving them.
+///
+/// A tabpage that is closed never says so, so its trees would stay in the map for the life
+/// of the session; the oldest are dropped past this. Returning to one of those still puts
+/// its windows back on their canvases — the grid mappings say which — but rebuilds each
+/// canvas as a row.
+const SAVED_TABPAGES: usize = 8;
+
 /// A tiling area the client owns.
 ///
 /// The tree of windows tiled over it, and the extent of the grid space it fills. Neovim
@@ -560,15 +573,42 @@ pub struct Editor {
     /// stays quiet in the trace log. `win_pos` arrives for every window on every redraw
     /// and each one re-applies the tree.
     applied_rects: Option<HashMap<u64, GridRect<u64>>>,
+    /// The windows each canvas drew, in tree order, as of the last `apply_canvas`.
+    ///
+    /// The rects alone are not enough to see an order change: `:wincmd x` swaps two
+    /// windows and every rectangle stays where it was, so a layout that is drawn in the
+    /// wrong order is invisible to the rect comparison. This is what the trace says
+    /// changed, so a wrong order can be read out of the log against `nvim_list_wins()`.
+    applied_order: HashMap<u64, Vec<u64>>,
+    /// The trees each canvas held in a tabpage this client has left, by tabpage handle.
+    ///
+    /// A tabpage is come back to with the same window handles, so the tree a canvas was
+    /// holding is exactly the layout to put back — shape, order and proportions included.
+    /// A tree is only put back when the window asking for that canvas is in it; one that
+    /// holds another tabpage's windows is dropped rather than shown for a frame.
+    saved_trees: HashMap<u64, HashMap<u64, Node>>,
+    /// The tabpages `saved_trees` holds, oldest first.
+    ///
+    /// A tabpage that is closed never says so, and nothing would take its trees out of the
+    /// map; the oldest are forgotten past [`SAVED_TABPAGES`], which is a bound on forgotten
+    /// tabpages rather than on how many can be switched between.
+    saved_order: Vec<u64>,
+    /// The tabpage whose windows are on screen: the handle the last reset named.
+    showing_tabpage: u64,
+    /// The windows Neovim says it is tiling, and the grid each one draws into.
+    ///
+    /// The tree is built from layout requests, so a request the client cannot map leaves
+    /// it disagreeing with the server in silence: a window the server shows but no canvas
+    /// holds disappears, and a leaf the server has closed keeps a dead grid on screen.
+    /// `win_pos` is the server's own list of what it tiles — `win_float_pos` and the
+    /// chrome grids are not in it — and `win_hide`/`win_close` retire an entry.
+    server_tiled: HashMap<u64, u64>,
     /// The command line, when Neovim is showing one (`ext_cmdline`).
     cmdline: Option<Cmdline>,
     /// The canvas of the OS window that has the focus: the one a command line is typed in.
     focused_canvas: u64,
     /// The canvases whose footer strip is currently drawn.
     cmdline_drawn: HashSet<u64>,
-    /// The canvases whose empty footer still has to be closed: the clear and the close
-    /// cannot travel in the same batch without the renderer dropping the clear.
-    cmdline_closing: HashSet<u64>,
     /// Style ids for the cursor cell of the command line, per attribute it sits on.
     caret_styles: HashMap<Option<u64>, u64>,
     /// Messages Neovim has shown (`ext_messages`), newest last.
@@ -582,6 +622,13 @@ pub struct Editor {
     message_styles: HashMap<u64, u64>,
     /// Grid the cursor is in, which is where a focus move starts from.
     current_grid: Option<u64>,
+    /// The float the cursor is in, when it is in one.
+    ///
+    /// `current_grid` stays on the last tiled window: a float is in no canvas's tree, so
+    /// nothing lays it out and nothing would follow a move into it. Whether the cursor is
+    /// in a float still matters, because Neovim's title names the buffer of the window the
+    /// cursor is in, and a float's buffer is a name no window on screen shows.
+    focused_float: Option<u64>,
     /// Cursor cell within that grid, used to pick between windows on the same edge.
     current_cell: (u64, u64),
     pub cursor: Cursor,
@@ -667,16 +714,21 @@ impl Editor {
             tab_selected_style: StatuslineStyle::default(),
             tab_fill_style: StatuslineStyle::default(),
             applied_rects: None,
+            applied_order: HashMap::new(),
+            saved_trees: HashMap::new(),
+            saved_order: Vec::new(),
+            showing_tabpage: FIRST_TABPAGE,
+            server_tiled: HashMap::new(),
             cmdline: None,
             focused_canvas: DEFAULT_CANVAS,
             cmdline_drawn: HashSet::new(),
-            cmdline_closing: HashSet::new(),
             caret_styles: HashMap::new(),
             messages: Messages::default(),
             showcmd: None,
             default_colors: Colors::new(None, None, None),
             message_styles: HashMap::new(),
             current_grid: None,
+            focused_float: None,
             current_cell: (0, 0),
             cursor: Cursor::new(),
             defined_styles: HashMap::new(),
@@ -828,12 +880,12 @@ impl Editor {
                 self.advance_startup_capture_on_flush();
                 self.refresh_statuslines();
                 self.refresh_tabs();
-                if !self.cmdline_closing.is_empty() {
-                    // A footer strip was cleared in the last batch and can be closed in
-                    // this one, which is a batch later than the clear.
-                    self.draw_footer();
+                // A frame is the first moment the tree and the server can be expected to
+                // agree: `win_pos` and the layout request that places the window travel in
+                // the same batch, in whichever order Neovim picks.
+                if self.ext_windows {
+                    self.check_server_windows();
                 }
-
                 #[cfg(target_os = "macos")]
                 {
                     self.active_editor_grid = retain_tiled_focus(
@@ -984,11 +1036,19 @@ impl Editor {
                     // the grid would pull a window the client moved back to the default
                     // one.
                     let placed_off = self.torn_off.remove(&window);
+                    self.server_tiled.insert(window, grid);
                     let canvas = placed_off
                         .or_else(|| self.canvas_holding(window))
                         .unwrap_or_else(|| self.canvas_id_of(grid));
-                    if !self.canvas_mut(canvas).layout.upsert(window, grid) {
-                        debug!("win_pos for unplaced window {window} (grid {grid})");
+                    self.restore_replaced_tree(canvas, window);
+                    // A window of a replaced set has no `win_split` to place it: the set is
+                    // announced as a whole, so the client is what decides where each one
+                    // goes. `upsert` would only refresh a window a tree already holds and
+                    // drop the rest, which is how a tabpage with several windows arrived as
+                    // one; `adopt` places a window the tree does not hold and refreshes the
+                    // grid of one it does, which is both cases.
+                    if !self.canvas_mut(canvas).layout.adopt(window, grid) {
+                        debug!("win_pos for window {window} (grid {grid}) found nowhere to go");
                     }
                     self.canvas_of_grid.insert(grid, canvas);
                     self.apply_layout();
@@ -1050,8 +1110,11 @@ impl Editor {
             }
             RedrawEvent::WindowHide { grid } => {
                 tracy_zone!("EditorWindowHide");
-                if self.ext_windows && self.remove_from_canvas(grid) {
-                    self.apply_layout();
+                if self.ext_windows {
+                    self.retire_tiled(grid);
+                    if self.remove_from_canvas(grid) {
+                        self.apply_layout();
+                    }
                 }
                 let window = self.windows.get_mut(&grid);
                 if let Some(window) = window {
@@ -1322,6 +1385,7 @@ impl Editor {
             // tiled on it has no OS window to show it and nothing to repaint it. `:bd` on
             // the only buffer of a torn-off window is exactly that.
             let canvas = self.canvas_id_of(grid);
+            self.retire_tiled(grid);
             if self.remove_from_canvas(grid) {
                 self.apply_layout();
                 // The last window of the last canvas is not dropped with it: Neovim is
@@ -1345,6 +1409,13 @@ impl Editor {
             if self.active_editor_grid == Some(grid) {
                 self.active_editor_grid = None;
             }
+        }
+        // A float the cursor was in that Neovim closed takes the title back to the window
+        // the canvas is on, and the next cursor move may well be to a cell it is already in,
+        // which sends nothing.
+        if self.focused_float == Some(grid) {
+            self.focused_float = None;
+            self.update_titles();
         }
         // A float is not in any tree, so nothing above took its mapping away: left behind it
         // would route a later use of the same grid — Neovim recycles them — to the canvas
@@ -1414,6 +1485,14 @@ impl Editor {
                     return;
                 }
                 let canvas = self.canvas_id_of_window(win1);
+                // A window placed by its own `win_pos` — which is what a replaced set does,
+                // and what a split does when the event order is the other way round — is
+                // taken out first: splitting it in again would leave two leaves for one
+                // window, and skipping the split would leave it where `adopt` put it.
+                if self.canvas_mut(canvas).layout.holds(win2) {
+                    trace!("split for window {win2}, which its own win_pos had placed");
+                    self.canvas_mut(canvas).layout.remove(grid2);
+                }
                 if !self.canvas_mut(canvas).layout.split(win1, win2, grid2, edge) {
                     // The window that was split is not in the tree, so there is no place
                     // to put the new one. Keep it visible instead of losing it.
@@ -1423,12 +1502,41 @@ impl Editor {
                 self.canvas_of_grid.insert(grid2, canvas);
                 self.apply_layout();
             }
-            WindowLayoutRequest::LayoutReset { .. } => {
+            WindowLayoutRequest::LayoutReset { tabpage } => {
                 // The visible set was replaced; the windows that follow are a new tree.
+                //
+                // Each canvas's tree is kept, under the tabpage that is being left: a
+                // tabpage that is come back to has the same window handles, and the tree is
+                // the whole shape it was left in. Without it a return would be rebuilt from
+                // arrivals that only say which canvas a window belongs on — every one of
+                // them on the base canvas, and as a row.
+                let mut trees = HashMap::new();
+                for (id, canvas) in self.canvases.iter_mut() {
+                    if let Some(root) = canvas.layout.take_tree() {
+                        trees.insert(*id, root);
+                    }
+                }
+                self.remember_trees(self.showing_tabpage, trees);
+                self.showing_tabpage = tabpage;
                 for canvas in self.canvases.values_mut() {
                     canvas.layout.clear();
                 }
-                self.canvas_of_grid.clear();
+                // The grid mappings stay: the windows of the set that just left are hidden
+                // right after this, and a `win_hide` for a grid no mapping claims routes to
+                // the base canvas — the canvas that was drawing it never hears that it is
+                // gone and keeps the frame. A grid that comes back on another canvas
+                // overwrites its mapping with the `win_pos` that re-places it.
+                //
+                // The window set itself is cleared: the windows of the tabpage that left
+                // are not closed, only no longer shown, so the server never retires them.
+                // Keeping them would have the next frame adopt them back onto a canvas; the
+                // ones that are still tiled announce themselves in the same batch.
+                self.server_tiled.clear();
+                trace!(
+                    "window set replaced: on tabpage {tabpage}, {} canvases, {} tabpages kept",
+                    self.canvases.len(),
+                    self.saved_trees.len()
+                );
             }
             WindowLayoutRequest::MoveCursor { direction, count } => {
                 if let Some(edge) = Edge::from_flags(direction) {
@@ -1560,7 +1668,29 @@ impl Editor {
 
     /// The canvas `grid` is laid out on.
     fn canvas_id_of(&self, grid: u64) -> u64 {
-        self.canvas_of_grid.get(&grid).copied().unwrap_or(DEFAULT_CANVAS)
+        self.canvas_of_grid
+            .get(&grid)
+            .copied()
+            .filter(|id| self.canvases.contains_key(id))
+            .unwrap_or_else(|| self.some_canvas())
+    }
+
+    /// A canvas that exists, for a window the client has no place for.
+    ///
+    /// The base canvas is the answer while it is there: it is where Neovim's own grid is
+    /// drawn, so it is the one window that is always meant to exist. If it was closed
+    /// anyway, the focused canvas is the next best thing and any canvas beats a canvas id
+    /// nothing is drawing: `canvas_mut` would make the record, and the window would be
+    /// laid out into an OS window that does not exist.
+    fn some_canvas(&self) -> u64 {
+        if self.canvases.contains_key(&DEFAULT_CANVAS) {
+            return DEFAULT_CANVAS;
+        }
+        self.canvases
+            .keys()
+            .copied()
+            .min_by_key(|id| (u8::from(*id != self.focused_canvas), *id))
+            .unwrap_or(DEFAULT_CANVAS)
     }
 
     /// Canvas `id`, created if it did not exist yet.
@@ -1571,6 +1701,90 @@ impl Editor {
             layout.set_chrome(chrome);
             Canvas { layout, size: Size::default() }
         })
+    }
+
+    /// Keeps the trees a tabpage was laid out with, oldest tabpages forgotten first.
+    fn remember_trees(&mut self, tabpage: u64, trees: HashMap<u64, Node>) {
+        self.saved_order.retain(|saved| *saved != tabpage);
+        if trees.is_empty() {
+            self.saved_trees.remove(&tabpage);
+            return;
+        }
+        self.saved_trees.insert(tabpage, trees);
+        self.saved_order.push(tabpage);
+        while self.saved_order.len() > SAVED_TABPAGES {
+            let oldest = self.saved_order.remove(0);
+            self.saved_trees.remove(&oldest);
+        }
+    }
+
+    /// Puts a canvas's tree from before the reset back, if `window` belongs in it.
+    ///
+    /// The first window that asks for a canvas decides: if the tabpage it belongs to is
+    /// the one that canvas was holding, the whole tree goes back and every later arrival
+    /// only refreshes its grid. A tree holding another tabpage's windows would draw them
+    /// for a frame before the frame check pruned them, so it is dropped instead.
+    fn restore_replaced_tree(&mut self, canvas: u64, window: u64) {
+        let Some(trees) = self.saved_trees.get_mut(&self.showing_tabpage) else {
+            return;
+        };
+        let Some(root) = trees.remove(&canvas) else {
+            return;
+        };
+        if !Layout::tree_holds(&root, window) {
+            return;
+        }
+        trace!(
+            "canvas {canvas} takes its tree back for window {window} on tabpage {}",
+            self.showing_tabpage
+        );
+        self.canvas_mut(canvas).layout.place_tree(root);
+    }
+
+    /// Forgets that the server tiles the window drawn into `grid`.
+    ///
+    /// Called for the window before its leaf is taken out, because the leaf is the only
+    /// place the client maps a grid back to a window.
+    fn retire_tiled(&mut self, grid: u64) {
+        let canvas = self.canvas_id_of(grid);
+        let window = self.canvases.get(&canvas).and_then(|canvas| canvas.layout.window(grid));
+        if let Some(window) = window {
+            self.server_tiled.remove(&window);
+        }
+    }
+
+    /// Compares the tree with the windows Neovim says it tiles, and repairs a difference.
+    ///
+    /// Order cannot be compared — under a client-owned layout the tree's order *is* the
+    /// screen's, and the server is told about it rather than the other way round — but the
+    /// set can, and it is what a layout request that could not be mapped corrupts. The
+    /// repair leans towards leaving a window visible: a leaf the server no longer lists is
+    /// dropped, and a window it lists that no canvas holds joins the focused one.
+    fn check_server_windows(&mut self) {
+        let leaves =
+            self.canvases.values().flat_map(|canvas| canvas.layout.leaves()).collect::<Vec<_>>();
+        let Drift { stray, missing } = layout_drift(&leaves, &self.server_tiled);
+        if stray.is_empty() && missing.is_empty() {
+            return;
+        }
+
+        warn!(
+            "the layout and the windows Neovim tiles disagree: stray {stray:?}, missing \
+             {missing:?}; rebuilding from the windows Neovim shows"
+        );
+        for (_, grid) in stray {
+            self.remove_from_canvas(grid);
+        }
+        // The focused canvas is the one the user is looking at, so it is where a window
+        // the tree lost can still be read.
+        let canvas = self.focused_canvas;
+        for (window, grid) in missing {
+            warn!("putting window {window} (grid {grid}) back on canvas {canvas}");
+            if self.canvas_mut(canvas).layout.adopt(window, grid) {
+                self.canvas_of_grid.insert(grid, canvas);
+            }
+        }
+        self.apply_layout();
     }
 
     /// Takes `grid` out of the tree, wherever it was.
@@ -1627,6 +1841,15 @@ impl Editor {
     /// so the window layer is told to close the one that did. A canvas whose view is
     /// already gone, as in a merge, makes that a no-op.
     fn drop_canvas(&mut self, canvas: u64) {
+        if canvas == DEFAULT_CANVAS {
+            // The base canvas is where Neovim draws its own grid, and the answer for any
+            // window the client has no place for. Closing it closes the one OS window that
+            // is always meant to be there, and the next window that falls back to it would
+            // be laid out into a canvas nothing is drawing. It stays, empty and blank.
+            trace!("the base canvas is empty, and stays");
+            return;
+        }
+        trace!("dropping canvas {canvas}");
         self.canvases.remove(&canvas);
         if self.focused_canvas == canvas {
             self.focused_canvas = DEFAULT_CANVAS;
@@ -1635,8 +1858,13 @@ impl Editor {
         // Nothing is left to show a grid that was only here, and the id will come back: a
         // mapping kept for it would route a later window's draws to a canvas that is gone.
         self.canvas_of_grid.retain(|_, held| *held != canvas);
+        // Same for the memory of where a tabpage's windows were: the OS window that showed
+        // them is closed, and the client has no way to open another for that canvas.
+        for trees in self.saved_trees.values_mut() {
+            trees.remove(&canvas);
+        }
+        self.applied_order.remove(&canvas);
         self.cmdline_drawn.remove(&canvas);
-        self.cmdline_closing.remove(&canvas);
         // The strips of this canvas are drawn on it, and every one of them would stay on
         // screen otherwise: no window is left to repaint it.
         let separators = self.separator_strips.remove(&canvas).unwrap_or_default();
@@ -1653,7 +1881,22 @@ impl Editor {
     fn handle_command(&mut self, command: EditorCommand) {
         match command {
             EditorCommand::SetCanvasSize { canvas, size } => {
+                let is_new = !self.canvases.contains_key(&canvas);
                 self.canvas_mut(canvas).size = size;
+                // A canvas that has just been given a window is the one thing that never
+                // heard `default_colors_set`: it arrives once, at startup, and one is handed
+                // to the canvases that exist when it is queued. Without this the window comes
+                // up in Neovide's own colours instead of the colorscheme's — a torn-off
+                // window is dark while every other one is not. A canvas only this size for a
+                // new OS window is sent this once; later reports are resizes of the same one.
+                if is_new {
+                    self.send_canvas_batch(
+                        canvas,
+                        vec![DrawCommand::DefaultStyleChanged(Style::new(
+                            self.default_colors.clone(),
+                        ))],
+                    );
+                }
                 self.apply_layout();
             }
             EditorCommand::MoveCurrentWindowToCanvas(canvas) => {
@@ -1799,7 +2042,7 @@ impl Editor {
         self.canvases
             .iter()
             .find_map(|(id, canvas)| canvas.layout.holds(window).then_some(*id))
-            .unwrap_or(DEFAULT_CANVAS)
+            .unwrap_or_else(|| self.some_canvas())
     }
 
     /// Places every window from the tree, and tells Neovim the sizes it chose.
@@ -1847,6 +2090,11 @@ impl Editor {
         if self.applied_rects.as_ref() != Some(&rects) {
             trace!("apply_layout canvas={id} size={canvas:?} leaves={leaves:?} rects={rects:?}");
             self.applied_rects = Some(rects.clone());
+        }
+        let order: Vec<u64> = leaves.iter().map(|leaf| leaf.window).collect();
+        if self.applied_order.get(&id) != Some(&order) {
+            trace!("layout order canvas={id} windows={order:?}");
+            self.applied_order.insert(id, order);
         }
         for leaf in leaves {
             let Some(area) = rects.get(&leaf.grid) else {
@@ -2581,12 +2829,6 @@ impl Editor {
         }
         let grid = cmdline_grid(id);
 
-        if self.cmdline_closing.remove(&id) {
-            // The clear went out in the previous batch; the strip itself can go now.
-            self.cmdline_drawn.remove(&id);
-            self.close_chrome_strip(grid);
-        }
-
         let width = canvas.width;
         let row = if active {
             self.cmdline.as_ref().map(|cmdline| cmdline.row(width as usize))
@@ -2599,7 +2841,16 @@ impl Editor {
             (true, false, Some(content)) => Some(content),
             _ => None,
         };
-        if row.is_none() && showcmd.is_none() && !self.cmdline_drawn.contains(&id) {
+        if row.is_none() && showcmd.is_none() {
+            // Nothing to show. If something was showing, the strip goes the way every other
+            // strip goes: `close_chrome_strip` paints its cells blank into the batch that is
+            // open and `flush_draw_batch` closes it in the next one, because a close in the
+            // same batch as the clear leaves the cleared pixels behind. Finishing the batch
+            // here is what closing on a later flush used to be for.
+            if self.cmdline_drawn.remove(&id) {
+                self.close_chrome_strip(grid);
+                self.flush_draw_batch();
+            }
             return;
         }
 
@@ -2664,10 +2915,6 @@ impl Editor {
         );
         if row.is_some() || showcmd.is_some() {
             self.cmdline_drawn.insert(id);
-        } else {
-            // Cleared: one pass later the strip is closed, so the clear is not dropped
-            // along with the window it was drawn into.
-            self.cmdline_closing.insert(id);
         }
     }
 
@@ -2714,11 +2961,17 @@ impl Editor {
     /// window used to wear it: two windows read as the same buffer, and the one being edited
     /// was not the one named. A canvas that does not hold that window names the buffer its own
     /// tab strip is on instead, which is what a window title is for.
+    ///
+    /// A float that has the focus is not an exception: Neovim's title then names the float's
+    /// own buffer — `minifiles://7//tmp/tree` for an opened explorer — which is a name nothing
+    /// on screen shows and the user cannot act on. The canvas is still the one being edited, so
+    /// it keeps naming the buffer its tab strip draws.
     fn update_titles(&mut self) {
         let current = self.canvas_id_of(self.current_grid.unwrap_or_default());
+        let current_is_float = self.focused_float.is_some();
         let canvases: Vec<u64> = self.canvases.keys().copied().collect();
         for id in canvases {
-            let title = if id == current {
+            let title = if id == current && !current_is_float {
                 self.window_title.clone()
             } else {
                 self.canvas_title(id).unwrap_or_else(|| self.window_title.clone())
@@ -3326,8 +3579,14 @@ impl Editor {
 
     fn set_cursor_position(&mut self, grid: u64, grid_left: u64, grid_top: u64) {
         // Entering a window can move which canvas the title belongs to, and the cursor moves
-        // far more often than the window it is in changes.
-        let entered = self.current_grid != Some(grid);
+        // far more often than the window it is in changes. A move into or out of a float
+        // changes it as well: the title names the buffer of the window the cursor is in, and
+        // Neovim sends it before the cursor arrives, so the canvas has to be told again once
+        // it knows the float is the one being edited in.
+        let float_of_cursor =
+            self.windows.get(&grid).filter(|window| window.is_float()).map(|_| grid);
+        let entered = self.current_grid != Some(grid) || self.focused_float != float_of_cursor;
+        self.focused_float = float_of_cursor;
         if self.ext_windows
             && self.canvases.values().any(|canvas| canvas.layout.window(grid).is_some())
         {
@@ -4129,6 +4388,15 @@ fn route_commands(
                     per_canvas.entry(*canvas).or_default().push(DrawCommand::UpdateCursor(cursor));
                 }
             }
+            // The intro band is the session's: it is the messages Neovim showed before the
+            // first frame, replayed once the message UI is back. It belongs where Neovim's
+            // own grid is, which is the window that ran the startup; handed to every canvas
+            // it replayed into every OS window the user had open.
+            _ if is_startup_band(&command) => {
+                if canvases.contains(&DEFAULT_CANVAS) {
+                    per_canvas.entry(DEFAULT_CANVAS).or_default().push(command);
+                }
+            }
             _ => {
                 for canvas in &canvases {
                     per_canvas.entry(*canvas).or_default().push(command.clone());
@@ -4137,6 +4405,18 @@ fn route_commands(
         }
     }
     per_canvas.into_iter().collect()
+}
+
+/// Whether `command` draws the band Neovim's startup messages are replayed into.
+fn is_startup_band(command: &DrawCommand) -> bool {
+    matches!(
+        command,
+        DrawCommand::StartupMessage { .. }
+            | DrawCommand::ClearStartupMessages
+            | DrawCommand::StartupPrompt
+            | DrawCommand::UIReady
+            | DrawCommand::ReplayStartupMessages
+    )
 }
 
 /// Based on formula in https://graphicdesign.stackexchange.com/questions/62368/automatically-select-a-foreground-color-based-on-a-background-color
@@ -4152,6 +4432,34 @@ fn window_theme_for_background(background_color: Option<Color4f>) -> Option<Them
     match background_color.unwrap() {
         color if is_light_color(&color) => Some(Theme::Light),
         _ => Some(Theme::Dark),
+    }
+}
+
+/// Where a layout and the windows the server tiles disagree.
+///
+/// Both halves are `(window, grid)` pairs so a repair has the grid to work with: a window
+/// that has to be put back needs the grid it draws into, which only the announcement that
+/// created the entry knows.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Drift {
+    /// Leaves the server does not tile. The repair drops them.
+    stray: Vec<(u64, u64)>,
+    /// Windows the server tiles that no canvas holds. The repair puts them back.
+    missing: Vec<(u64, u64)>,
+}
+
+fn layout_drift(leaves: &[Leaf], server_tiled: &HashMap<u64, u64>) -> Drift {
+    Drift {
+        stray: leaves
+            .iter()
+            .filter(|leaf| !server_tiled.contains_key(&leaf.window))
+            .map(|leaf| (leaf.window, leaf.grid))
+            .collect(),
+        missing: server_tiled
+            .iter()
+            .filter(|(window, _)| !leaves.iter().any(|leaf| leaf.window == **window))
+            .map(|(window, grid)| (*window, *grid))
+            .collect(),
     }
 }
 
@@ -4227,6 +4535,25 @@ mod tests {
         assert_eq!(vec![true], cursors(&routed, 1));
     }
 
+    /// Every command a batch leaves on a canvas.
+    fn all_commands(routed: &[(u64, Vec<DrawCommand>)], canvas: u64) -> Vec<DrawCommand> {
+        routed
+            .iter()
+            .find(|(id, _)| *id == canvas)
+            .map(|(_, commands)| commands.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn the_startup_band_goes_to_the_window_that_started_neovim() {
+        // Two canvases, and a replay that used to be handed to both: the window the user
+        // tore off is not the one the startup messages belong to.
+        let routed = route(vec![DrawCommand::ReplayStartupMessages]);
+
+        assert_eq!(vec![DrawCommand::ReplayStartupMessages], all_commands(&routed, 0));
+        assert!(all_commands(&routed, 1).is_empty());
+    }
+
     #[test]
     fn a_route_wide_command_reaches_every_canvas() {
         let routed = route(vec![DrawCommand::ModeChanged(EditorMode::Normal)]);
@@ -4235,6 +4562,42 @@ mod tests {
         for (_, commands) in &routed {
             assert_eq!(1, commands.len());
         }
+    }
+
+    fn leaf(window: u64, grid: u64) -> Leaf { Leaf { window, grid, size: Size::default() } }
+
+    #[test]
+    fn a_layout_that_matches_the_windows_neovim_tiles_has_no_drift() {
+        let leaves = vec![leaf(1000, 2), leaf(1001, 3)];
+        let server = HashMap::from([(1000, 2), (1001, 3)]);
+
+        assert_eq!(Drift::default(), layout_drift(&leaves, &server));
+    }
+
+    #[test]
+    fn a_leaf_the_server_does_not_tile_is_reported_with_its_grid() {
+        // The window was closed and the leaf stayed behind: the repair needs the grid,
+        // because that is what the tree removes by.
+        let leaves = vec![leaf(1000, 2), leaf(1001, 3)];
+        let server = HashMap::from([(1000, 2)]);
+
+        assert_eq!(
+            Drift { stray: vec![(1001, 3)], missing: vec![] },
+            layout_drift(&leaves, &server)
+        );
+    }
+
+    #[test]
+    fn a_window_the_server_tiles_that_no_canvas_holds_is_reported_with_its_grid() {
+        // A layout request that could not be mapped leaves the window announced by
+        // `win_pos` and placed by nobody.
+        let leaves = vec![leaf(1000, 2)];
+        let server = HashMap::from([(1000, 2), (1001, 3)]);
+
+        assert_eq!(
+            Drift { stray: vec![], missing: vec![(1001, 3)] },
+            layout_drift(&leaves, &server)
+        );
     }
 
     #[test]

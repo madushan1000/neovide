@@ -44,12 +44,51 @@ impl ProgressBarUpdate {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, PartialEq)]
+pub enum ForceClickKind {
+    Text,
+    Url,
+    File,
+}
+
+#[cfg(target_os = "macos")]
+impl From<&str> for ForceClickKind {
+    fn from(value: &str) -> Self {
+        match value {
+            "url" => ForceClickKind::Url,
+            "file" => ForceClickKind::File,
+            _ => ForceClickKind::Text,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum WindowCommand {
     TitleChanged(String),
     SetMouseEnabled(bool),
     ListAvailableFonts,
     FocusWindow,
+    #[cfg(target_os = "macos")]
+    TouchpadPressure {
+        col: i64,
+        row: i64,
+        entity: String,
+        guifont: String,
+        kind: ForceClickKind,
+    },
+    #[cfg(target_os = "macos")]
+    HighlightMatchingPair {
+        grid: u64,
+        row: u64,
+        column: u64,
+        text: Option<String>,
+    },
+    #[cfg(target_os = "macos")]
+    DocumentStateChanged {
+        path: String,
+        modified: bool,
+    },
     Minimize,
     /// Closes the OS window showing the canvas this is addressed to, as its own close
     /// button would: the windows on that canvas merge back into another one, or the session
@@ -62,9 +101,26 @@ pub enum WindowCommand {
     UnregisterRightClick,
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, PartialEq)]
+pub enum MacShortcutCommand {
+    TogglePinnedWindow,
+    ShowEditorSwitcher,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum UserEvent {
     DrawCommandBatch(Vec<DrawCommand>),
+    #[cfg(target_os = "macos")]
+    OpenFiles {
+        files: Vec<String>,
+        cwd: Option<String>,
+        caller_cwd: Option<String>,
+        tabs: bool,
+        new_window: bool,
+        neovim_bin: Option<String>,
+        neovim_args: Option<Vec<String>>,
+    },
     WindowCommand(WindowCommand),
     SettingsChanged(SettingsChanged),
     ConfigsChanged(Box<HotReloadConfigs>),
@@ -107,6 +163,12 @@ pub enum UserEvent {
     CanvasEmptied {
         canvas: u64,
     },
+    #[cfg(target_os = "macos")]
+    CreateWindow,
+    #[cfg(target_os = "macos")]
+    ActivateWindow(winit::window::WindowId),
+    #[cfg(target_os = "macos")]
+    MacShortcut(MacShortcutCommand),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +219,11 @@ impl From<Vec<DrawCommand>> for UserEvent {
 
 impl From<WindowCommand> for UserEvent {
     fn from(value: WindowCommand) -> Self { UserEvent::WindowCommand(value) }
+}
+
+#[cfg(target_os = "macos")]
+impl From<MacShortcutCommand> for EventPayload {
+    fn from(value: MacShortcutCommand) -> Self { EventPayload::all(UserEvent::MacShortcut(value)) }
 }
 
 impl From<SettingsChanged> for UserEvent {

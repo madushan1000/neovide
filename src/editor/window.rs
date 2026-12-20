@@ -208,6 +208,12 @@ impl Window {
     #[cfg(target_os = "macos")]
     pub fn viewport(&self) -> Option<WindowViewport> { self.viewport }
 
+    /// Whether this grid floats over another one rather than being tiled by a canvas.
+    ///
+    /// A float is in no canvas's tree, so anything that names a canvas — its tab strip, its
+    /// title — has to ask this before reading the window the cursor is in.
+    pub fn is_float(&self) -> bool { self.anchor_info.is_some() }
+
     pub fn set_viewport(&mut self, viewport: WindowViewport) { self.viewport = Some(viewport); }
 
     #[cfg(target_os = "macos")]

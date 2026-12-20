@@ -298,6 +298,31 @@ impl Layout {
         self.current = None;
     }
 
+    /// Takes the tree out of the layout, for a caller that means to put it back.
+    ///
+    /// `win_layout_reset` replaces the visible set as a unit, and the windows a tabpage is
+    /// come back to are the ones a canvas held before: keeping the tree is what lets a
+    /// return land in the shape and proportions it was left in, instead of being rebuilt
+    /// from arrivals that only say which canvas a window belongs on.
+    pub fn take_tree(&mut self) -> Option<Node> { self.root.take() }
+
+    /// Puts a tree taken by [`Layout::take_tree`] back.
+    ///
+    /// The caller decides whether the windows it is about to place belong in it; a tree
+    /// that is put back with windows the server no longer tiles is pruned by the frame
+    /// check, which compares every leaf with what Neovim says it shows.
+    pub fn place_tree(&mut self, root: Node) { self.root = Some(root); }
+
+    /// Whether a tree holds `window`, for a caller deciding whether to place it back.
+    pub fn tree_holds(root: &Node, window: u64) -> bool {
+        match root {
+            Node::Leaf(leaf) => leaf.window == window,
+            Node::Split(split) => {
+                split.children.iter().any(|child| Self::tree_holds(child, window))
+            }
+        }
+    }
+
     pub fn leaves(&self) -> Vec<Leaf> {
         let mut leaves = Vec::new();
         if let Some(root) = self.root.as_ref() {
@@ -1083,6 +1108,35 @@ mod tests {
         assert!(layout.upsert(1, 2));
 
         assert_eq!((0, 0, 80, 24), rect(&layout, CANVAS, 2));
+    }
+
+    #[test]
+    fn a_tree_that_is_taken_and_placed_again_lays_out_the_same() {
+        let mut layout = Layout::new();
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Below);
+        layout.split(2, 3, 6, Edge::Right);
+        let before = layout.rects(CANVAS);
+        let leaves = layout.leaves();
+
+        let tree = layout.take_tree().unwrap();
+        layout.place_tree(tree);
+
+        assert_eq!(before, layout.rects(CANVAS));
+        assert_eq!(leaves, layout.leaves());
+    }
+
+    #[test]
+    fn a_tree_says_which_windows_it_holds() {
+        let mut layout = Layout::new();
+        layout.upsert(1, 2);
+        layout.split(1, 2, 4, Edge::Below);
+
+        let tree = layout.take_tree().unwrap();
+
+        assert!(Layout::tree_holds(&tree, 1));
+        assert!(Layout::tree_holds(&tree, 2));
+        assert!(!Layout::tree_holds(&tree, 3));
     }
 
     #[test]

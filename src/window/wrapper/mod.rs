@@ -569,6 +569,16 @@ impl WinitWindowWrapper {
         }
 
         let Some(target_window_id) = self.resolve_target_window_id(target) else {
+            // A window that does not exist yet still has to be born with the title the server
+            // has already chosen for it. Every other command here is about something that
+            // window is doing, so dropping it loses nothing; a title is different, because
+            // Neovim sends one only when it changes — a session with a static 'titlestring'
+            // never sends a second, and the window would wear "Neovide" for good.
+            if let WindowCommand::TitleChanged(title) = command
+                && let Some(session) = self.session.as_mut()
+            {
+                session.title = title;
+            }
             return;
         };
 
