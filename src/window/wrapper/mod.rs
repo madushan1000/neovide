@@ -126,6 +126,13 @@ const DROP_TIMEOUT: Duration = Duration::from_millis(500);
 /// stuck rather than deliberate.
 const TAB_DROP_TIMEOUT: Duration = Duration::from_millis(300);
 
+/// How far a window this client opens for itself is offset from the one it came from.
+///
+/// A window created without a position is placed by the compositor, which lands it on top of
+/// the one it was opened from. Two windows of the same size in the same place read as a
+/// window that failed to open, so each one steps down and to the right instead.
+const CASCADE_STEP: f64 = 30.0;
+
 impl StartupMessageFlush {
     fn into_command(self, messages: Vec<StartupMessage>) -> Option<ParallelCommand> {
         match self {
@@ -1361,17 +1368,21 @@ impl WinitWindowWrapper {
             return;
         };
 
-        self.create_view(event_loop, proxy, session_id, crate::editor::DEFAULT_CANVAS);
+        self.create_view(event_loop, proxy, session_id, crate::editor::DEFAULT_CANVAS, None);
     }
 
     /// Opens an OS window showing `canvas` of the session. Launches nothing: the session is
     /// the connection, and this is one more place its layout is drawn.
+    ///
+    /// `position` is where the compositor should put it, for the windows this client opens on
+    /// a gesture rather than the first one of a session.
     pub fn create_view(
         &mut self,
         event_loop: &ActiveEventLoop,
         proxy: &EventLoopProxy<EventPayload>,
         session_id: SessionId,
         canvas: u64,
+        position: Option<dpi::LogicalPosition<f64>>,
     ) -> Option<WindowId> {
         tracy_zone!("try_create_window");
 
@@ -1501,6 +1512,12 @@ impl WinitWindowWrapper {
             window.set_outer_position(position);
         }
 
+        // A window opened on a gesture goes where that gesture left room for it, rather than
+        // wherever the compositor decides to stack it.
+        if let Some(position) = position {
+            window.set_outer_position(position);
+        }
+
         // Check that window is visible in some monitor, and reposition it if not.
         if let Ok(previous_position) = window.outer_position()
             && let Some(current_monitor) = window.current_monitor()
@@ -1587,7 +1604,7 @@ impl WinitWindowWrapper {
         self.ui_state =
             if should_apply_initial_window_size { UIState::FirstFrame } else { UIState::Initing };
 
-        let mouse_manager = MouseManager::new(self.settings.clone(), canvas);
+        let mouse_manager = MouseManager::new(self.settings.clone());
         let mut mouse_manager = mouse_manager;
         mouse_manager.enabled = view_mouse_enabled;
         let mut state = ViewState::new();
@@ -1640,6 +1657,47 @@ impl WinitWindowWrapper {
         }
 
         Some(window.id())
+    }
+
+    /// Where a window this client opens for itself goes, offset from the one it came from.
+    ///
+    /// Left to the compositor, a window lands on top of the one it was opened from: two
+    /// windows of the same size in the same place read as one window that never opened.
+    /// Stepping down and to the right keeps both in view, and each further window steps once
+    /// more, so a stack of them walks that way. Nothing here knows where a dragged pointer was
+    /// let go — winit reports no position outside a window — so the release point is
+    /// approximated by the window it came from.
+    ///
+    /// Only a client that may place its own windows can use this. Wayland does not: winit's
+    /// `set_outer_position` is a documented no-op there, and the one placement the protocol
+    /// offers, `xdg_toplevel.move`, needs a button serial from the moving surface, which a
+    /// window created this instant does not have. Under Wayland the compositor decides, and
+    /// asks no one.
+    fn cascade_position(&self, source: Option<WindowId>) -> Option<dpi::LogicalPosition<f64>> {
+        let source = source
+            .or_else(|| self.focused_views.iter().copied().next())
+            .or_else(|| self.views.keys().copied().next())?;
+        let window = &self.views.get(&source)?.window.winit_window;
+        let scale = window.scale_factor();
+        let origin = window.outer_position().ok()?.to_logical::<f64>(scale);
+        let step = CASCADE_STEP * self.views.len() as f64;
+        let mut position = dpi::LogicalPosition::new(origin.x + step, origin.y + step);
+        // Stay on the monitor the source is on: a step off its corner would put the window
+        // where the user cannot drag it back from.
+        if let Some(monitor) = window.current_monitor() {
+            let monitor_origin = monitor.position().to_logical::<f64>(scale);
+            let monitor_size = monitor.size().to_logical::<f64>(scale);
+            let size = window.outer_size().to_logical::<f64>(scale);
+            let past_right = position.x + size.width > monitor_origin.x + monitor_size.width;
+            let past_bottom = position.y + size.height > monitor_origin.y + monitor_size.height;
+            if past_right || past_bottom {
+                position = dpi::LogicalPosition::new(
+                    monitor_origin.x + CASCADE_STEP,
+                    monitor_origin.y + CASCADE_STEP,
+                );
+            }
+        }
+        Some(position)
     }
 
     /// The lowest canvas no window shows. Canvas 0 is the first window's.
@@ -1702,7 +1760,9 @@ impl WinitWindowWrapper {
             return;
         };
         let canvas = self.free_canvas();
-        let Some(window_id) = self.create_view(event_loop, proxy, session_id, canvas) else {
+        let position = self.cascade_position(None);
+        let Some(window_id) = self.create_view(event_loop, proxy, session_id, canvas, position)
+        else {
             return;
         };
         self.report_canvas_size(canvas, window_id);
@@ -1731,10 +1791,14 @@ impl WinitWindowWrapper {
     /// The new OS window starts with an empty canvas: a canvas only gains windows by taking
     /// them from another one, so the editor is asked to move the tab there, which for a
     /// group's last tab means moving the window itself.
+    ///
+    /// `source` is the view the drag started in. It is where the compositor puts the new
+    /// window if nothing else does, and it is the one window the tab did not land on.
     pub fn tear_off_tab(
         &mut self,
         event_loop: &ActiveEventLoop,
         proxy: &EventLoopProxy<EventPayload>,
+        source: WindowId,
         window: u64,
         column: u64,
     ) {
@@ -1742,7 +1806,9 @@ impl WinitWindowWrapper {
             return;
         };
         let canvas = self.free_canvas();
-        let Some(window_id) = self.create_view(event_loop, proxy, session_id, canvas) else {
+        let position = self.cascade_position(Some(source));
+        let Some(window_id) = self.create_view(event_loop, proxy, session_id, canvas, position)
+        else {
             return;
         };
         self.report_canvas_size(canvas, window_id);
@@ -1855,7 +1921,7 @@ impl WinitWindowWrapper {
             return false;
         }
         self.pending_tab_drop = None;
-        self.tear_off_tab(event_loop, proxy, drop.window, drop.column);
+        self.tear_off_tab(event_loop, proxy, drop.view, drop.window, drop.column);
         true
     }
 

@@ -25,7 +25,6 @@ use crate::bridge::SerialCommand;
 use crate::bridge::send_ui;
 use crate::cmd_line::CmdLineSettings;
 use crate::editor::CHROME_GRID_BASE;
-use crate::editor::DEFAULT_CANVAS;
 use crate::editor::TABLINE_GRID_BASE;
 use crate::editor::WindowType;
 use crate::editor::is_chrome_grid;
@@ -225,9 +224,6 @@ pub struct MouseManager {
 
     has_moved: bool,
     pub window_position: PixelPos<f32>,
-    /// The canvas this OS window shows, which decides who finds the window under the
-    /// pointer. See [`MouseManager::neovim_finds_window`].
-    canvas: u64,
 
     scroll_position: GridPos<f32>,
 
@@ -272,12 +268,11 @@ struct TabPress {
 }
 
 impl MouseManager {
-    pub fn new(settings: Arc<Settings>, canvas: u64) -> MouseManager {
+    pub fn new(settings: Arc<Settings>) -> MouseManager {
         MouseManager {
             drag_details: None,
             has_moved: false,
             window_position: PixelPos::default(),
-            canvas,
             grid_position: GridPos::default(),
             scroll_position: GridPos::default(),
             touch_position: HashMap::new(),
@@ -376,12 +371,12 @@ impl MouseManager {
     /// Whether Neovim is the one finding the window under the pointer.
     ///
     /// Grid 0 asks Neovim to look the position up in its own frame tree. That tree describes
-    /// one canvas: the one its base grid is drawn on. A canvas this client laid out is not in
-    /// it, so the same position names whichever window happens to sit there on the base grid
-    /// — a press in a torn off window would land in the window it came from. The regions this
-    /// client drew are the only description of those windows, so they decide instead.
+    /// the screen only while the server lays it out: under a client-owned layout a window can
+    /// be drawn on another canvas, and the tree keeps the place it was split in, so the same
+    /// position names a window that is no longer there. The regions this client drew are the
+    /// only description of such a layout, so they name the window on every canvas.
     fn neovim_finds_window(&self) -> bool {
-        self.canvas == DEFAULT_CANVAS
+        !self.settings.get::<CmdLineSettings>().ext_windows
             && self.settings.get::<WindowSettings>().has_mouse_grid_detection
     }
 

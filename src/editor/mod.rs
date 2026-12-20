@@ -535,6 +535,8 @@ pub struct Editor {
     applied_rects: Option<HashMap<u64, GridRect<u64>>>,
     /// The command line, when Neovim is showing one (`ext_cmdline`).
     cmdline: Option<Cmdline>,
+    /// The canvas of the OS window that has the focus: the one a command line is typed in.
+    focused_canvas: u64,
     /// The canvases whose footer strip is currently drawn.
     cmdline_drawn: HashSet<u64>,
     /// The canvases whose empty footer still has to be closed: the clear and the close
@@ -637,6 +639,7 @@ impl Editor {
             tab_fill_style: StatuslineStyle::default(),
             applied_rects: None,
             cmdline: None,
+            focused_canvas: DEFAULT_CANVAS,
             cmdline_drawn: HashSet::new(),
             cmdline_closing: HashSet::new(),
             caret_styles: HashMap::new(),
@@ -719,7 +722,33 @@ impl Editor {
         for command in batch {
             match &command {
                 DrawCommand::Window { grid_id, .. } => {
+                    // A strip this client draws is routed by the canvas it was placed on.
+                    // Without one it is a strip that has already been retired, and the base
+                    // canvas is no place for it: it would be drawn into a window that never
+                    // showed it, where its row covers whatever the window keeps there.
+                    if is_chrome_grid(*grid_id) && !self.canvas_of_grid.contains_key(grid_id) {
+                        trace!("dropping {command:?} for a strip no canvas holds");
+                        continue;
+                    }
                     per_canvas.entry(self.canvas_id_of(*grid_id)).or_default().push(command);
+                }
+                // The cursor is the current window's, so only the canvas showing that window
+                // draws it. Handed to every canvas it would be drawn on all of them, and
+                // moving in one OS window drags a block around the buffer the others show.
+                // The rest are told it is off: the copy a renderer holds is state, drawn
+                // again every frame, so staying silent would leave the block where it was.
+                DrawCommand::UpdateCursor(cursor) => {
+                    let owner = self.canvas_id_of(cursor.parent_window_id);
+                    for canvas in self.canvases.keys() {
+                        let mut cursor = cursor.clone();
+                        if *canvas != owner {
+                            cursor.enabled = false;
+                        }
+                        per_canvas
+                            .entry(*canvas)
+                            .or_default()
+                            .push(DrawCommand::UpdateCursor(cursor));
+                    }
                 }
                 _ => {
                     for canvas in self.canvases.keys() {
@@ -1285,8 +1314,29 @@ impl Editor {
     }
 
     fn close_window(&mut self, grid: u64) {
-        if self.ext_windows && self.remove_from_canvas(grid) {
-            self.apply_layout();
+        if self.ext_windows {
+            // The canvas the window was on has to be named before the leaf goes: a window
+            // Neovim closes can be the last one on a canvas, and a canvas with nothing
+            // tiled on it has no OS window to show it and nothing to repaint it. `:bd` on
+            // the only buffer of a torn-off window is exactly that.
+            let canvas = self.canvas_id_of(grid);
+            if self.remove_from_canvas(grid) {
+                self.apply_layout();
+                // The last window of the last canvas is not dropped with it: Neovim is
+                // closing windows and opening one for the buffer it brings back, and a
+                // session with no canvas would have nowhere to put it.
+                let empty = self
+                    .canvases
+                    .get(&canvas)
+                    .is_some_and(|state| state.layout.leaves().is_empty());
+                let another = self
+                    .canvases
+                    .iter()
+                    .any(|(id, state)| *id != canvas && !state.layout.leaves().is_empty());
+                if empty && another {
+                    self.drop_canvas(canvas);
+                }
+            }
         }
         #[cfg(target_os = "macos")]
         {
@@ -1550,6 +1600,9 @@ impl Editor {
     /// already gone, as in a merge, makes that a no-op.
     fn drop_canvas(&mut self, canvas: u64) {
         self.canvases.remove(&canvas);
+        if self.focused_canvas == canvas {
+            self.focused_canvas = DEFAULT_CANVAS;
+        }
         self.cmdline_drawn.remove(&canvas);
         self.cmdline_closing.remove(&canvas);
         // The strips of this canvas are drawn on it, and every one of them would stay on
@@ -1652,6 +1705,12 @@ impl Editor {
                 self.move_to_canvas(grid, canvas);
             }
             EditorCommand::FocusCanvas { canvas } => {
+                // The command line follows the window being typed in, whether or not
+                // Neovim's current window has to change for that.
+                if self.focused_canvas != canvas {
+                    self.focused_canvas = canvas;
+                    self.draw_footer();
+                }
                 let Some(target) =
                     self.canvases.get(&canvas).and_then(|canvas| canvas.layout.focus_target())
                 else {
@@ -2416,16 +2475,25 @@ impl Editor {
         if !self.ext_windows {
             return;
         }
-        // Every OS window shows the command line: it belongs to the session, the row it
-        // sits in belongs to the canvas, so there is one strip per canvas.
+        // The command line is the session's, but only one canvas is being typed in: a
+        // second window showing the same line reads as a line of its own, which is how a
+        // `:` ends up in the window the user is not in. It is the canvas of the window with
+        // the focus, so a window that loses the focus drops its footer and gets it back
+        // when it is typed in again.
+        let active = if self.canvases.contains_key(&self.focused_canvas) {
+            self.focused_canvas
+        } else {
+            DEFAULT_CANVAS
+        };
         let canvases: Vec<u64> = self.canvases.keys().copied().collect();
         for id in canvases {
-            self.draw_canvas_footer(id);
+            self.draw_canvas_footer(id, id == active);
         }
     }
 
-    /// Draws the footer row of canvas `id`.
-    fn draw_canvas_footer(&mut self, id: u64) {
+    /// Draws the footer row of canvas `id`, which shows the command line only when
+    /// `active`: on any other canvas the row is cleared, and then closed.
+    fn draw_canvas_footer(&mut self, id: u64, active: bool) {
         let canvas = self.layout_canvas(id);
         if canvas.width == 0 || canvas.height == 0 {
             return;
@@ -2439,11 +2507,15 @@ impl Editor {
         }
 
         let width = canvas.width;
-        let row = self.cmdline.as_ref().map(|cmdline| cmdline.row(width as usize));
+        let row = if active {
+            self.cmdline.as_ref().map(|cmdline| cmdline.row(width as usize))
+        } else {
+            None
+        };
         // `'showcmd'` sits at the right end of the row, and only ever alongside no command
         // line: Neovim shows it in normal mode, where the line is not open.
-        let showcmd = match (self.cmdline.is_some(), self.showcmd.clone()) {
-            (false, Some(content)) => Some(content),
+        let showcmd = match (active, self.cmdline.is_some(), self.showcmd.clone()) {
+            (true, false, Some(content)) => Some(content),
             _ => None,
         };
         if row.is_none() && showcmd.is_none() && !self.cmdline_drawn.contains(&id) {
@@ -2767,6 +2839,10 @@ impl Editor {
         // A strip is no grid of Neovim's, so nothing else would say which canvas its
         // batch belongs to: the routing needs it as much as a window does.
         self.canvas_of_grid.insert(grid, canvas);
+        // A close queued for this grid belongs to the pixels of its last life, which this
+        // draw covers: left pending it would close the strip that just came back, and the
+        // window would show nothing where the strip is drawn.
+        self.chrome_closing.retain(|(retired, _)| *retired != grid);
         let previous = self.chrome_canvas.insert(grid, canvas);
         match previous {
             Some(previous) if previous != canvas => {
