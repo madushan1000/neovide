@@ -738,46 +738,12 @@ impl Editor {
     /// canvas draws, so it is copied into each batch. Order within a canvas is the order
     /// Neovim produced: a command is appended where it appeared.
     fn split_by_canvas(&self, batch: Vec<DrawCommand>) -> Vec<(u64, Vec<DrawCommand>)> {
-        let mut per_canvas: BTreeMap<u64, Vec<DrawCommand>> = BTreeMap::new();
-        for command in batch {
-            match &command {
-                DrawCommand::Window { grid_id, .. } => {
-                    // A strip this client draws is routed by the canvas it was placed on.
-                    // Without one it is a strip that has already been retired, and the base
-                    // canvas is no place for it: it would be drawn into a window that never
-                    // showed it, where its row covers whatever the window keeps there.
-                    if is_chrome_grid(*grid_id) && !self.canvas_of_grid.contains_key(grid_id) {
-                        trace!("dropping {command:?} for a strip no canvas holds");
-                        continue;
-                    }
-                    per_canvas.entry(self.canvas_id_of(*grid_id)).or_default().push(command);
-                }
-                // The cursor is the current window's, so only the canvas showing that window
-                // draws it. Handed to every canvas it would be drawn on all of them, and
-                // moving in one OS window drags a block around the buffer the others show.
-                // The rest are told it is off: the copy a renderer holds is state, drawn
-                // again every frame, so staying silent would leave the block where it was.
-                DrawCommand::UpdateCursor(cursor) => {
-                    let owner = self.canvas_id_of(cursor.parent_window_id);
-                    for canvas in self.canvases.keys() {
-                        let mut cursor = cursor.clone();
-                        if *canvas != owner {
-                            cursor.enabled = false;
-                        }
-                        per_canvas
-                            .entry(*canvas)
-                            .or_default()
-                            .push(DrawCommand::UpdateCursor(cursor));
-                    }
-                }
-                _ => {
-                    for canvas in self.canvases.keys() {
-                        per_canvas.entry(*canvas).or_default().push(command.clone());
-                    }
-                }
-            }
-        }
-        per_canvas.into_iter().collect()
+        route_commands(
+            batch,
+            self.canvases.keys().copied().collect(),
+            &|grid| self.canvas_id_of(grid),
+            &|grid| self.canvas_of_grid.contains_key(&grid),
+        )
     }
 
     fn update_window_viewport(&mut self, grid: u64, viewport: WindowViewport) {
@@ -1652,10 +1618,6 @@ impl Editor {
                     return;
                 };
                 let list = self.tabs.get(&window).cloned().unwrap_or_default();
-                if list.len() <= 1 {
-                    trace!("tab {buffer} of window {window} is its group's only one: staying");
-                    return;
-                }
                 // The group that takes it is the one on that canvas the cursor was last in,
                 // which is exact where the pointer would have to be exact: one group per OS
                 // window. Two panes in one canvas cannot be told apart, and keep their tabs.
@@ -1665,6 +1627,10 @@ impl Editor {
                     return;
                 };
                 if target == window {
+                    return;
+                }
+                if list.len() <= 1 {
+                    self.merge_only_tab(window, buffer, target, None);
                     return;
                 }
                 let next = self.leave_tab(window, buffer, &list);
@@ -1727,6 +1693,9 @@ impl Editor {
                 if self.focused_canvas != canvas {
                     self.focused_canvas = canvas;
                     self.draw_footer();
+                    // A message is read where it was provoked, so the band follows the focus
+                    // the same way the line does.
+                    self.draw_messages();
                 }
                 let Some(target) =
                     self.canvases.get(&canvas).and_then(|canvas| canvas.layout.focus_target())
@@ -2060,9 +2029,8 @@ impl Editor {
             return;
         }
         if from != to && source.len() <= 1 {
-            // A group's only tab stays: moving it would leave that group with nothing to
-            // show. Its window is moved by dragging the statusline, as it is for a canvas.
-            trace!("tab {buffer} is group {from}'s only one: staying");
+            let at = Some(self.tab_drop_index(to, column, buffer));
+            self.merge_only_tab(from, buffer, to, at);
             return;
         }
         let index = self.tab_drop_index(to, column, buffer);
@@ -2115,8 +2083,48 @@ impl Editor {
         }
     }
 
-    /// Where a tab dropped at `column` of `window`'s strip lands, once `moving` is taken out.
+    /// Moves a group's only tab into another group, closing the group it came from.
     ///
+    /// A group with one tab is that tab: there is nothing left to show once it leaves, so the
+    /// window closes with it rather than sitting empty. Dropping such a tab on another group
+    /// therefore merges the two, which is what the gesture looks like it does — leaving the
+    /// tab where it was is the one answer the drop cannot mean.
+    ///
+    /// The tab joins the target before the source closes, so the buffer is on screen somewhere
+    /// while the close travels. The source window is closed by the server rather than by the
+    /// canvas machinery: closing it here would merge a lone window back into another canvas,
+    /// which is the opposite of merging its tab away.
+    fn merge_only_tab(&mut self, from: u64, buffer: u64, to: u64, at: Option<usize>) {
+        let Some(tab) = self
+            .tab_windows
+            .get(&from)
+            .and_then(|tabs| tabs.tabs.iter().find(|tab| tab.buffer == buffer).cloned())
+        else {
+            return;
+        };
+        trace!("tab {buffer} merging group {from} into {to}");
+        let position = at.unwrap_or(usize::MAX);
+        let taken = self.tabs.entry(to).or_default();
+        taken.retain(|held| *held != buffer);
+        taken.insert(position.min(taken.len()), buffer);
+        if let Some(tabs) = self.tab_windows.get_mut(&to) {
+            tabs.tabs.retain(|held| held.buffer != buffer);
+            tabs.tabs.insert(position.min(tabs.tabs.len()), tab);
+            tabs.current = buffer;
+        }
+        self.closed_tabs.entry(to).or_default().remove(&buffer);
+        if let Some(handler) = get_active_handler() {
+            send_ui(ParallelCommand::SetWindowBuffer { window: to, buffer }, &handler);
+            send_ui(ParallelCommand::CloseWindow { window: from }, &handler);
+        }
+        // The source group's strip goes with the window: it is on its way out, and drawing
+        // its tab meanwhile would put the tab on screen twice.
+        self.tabs.remove(&from);
+        self.tab_windows.remove(&from);
+        self.closed_tabs.remove(&from);
+        self.draw_tabs_now();
+    }
+
     /// Where a tab dropped at `column` of `window`'s strip lands, once `moving` is taken out.
     fn tab_drop_index(&self, window: u64, column: u64, moving: u64) -> usize {
         let list = self.tabs.get(&window).cloned().unwrap_or_default();
@@ -2641,23 +2649,30 @@ impl Editor {
         if !self.ext_windows {
             return;
         }
-        // Messages are the session's; the band they cover is the canvas's. Each OS window
-        // shows the messages of the connection it shows, over its own layout.
+        // The messages are the session's, but only one canvas is being typed in. A message
+        // shown in every OS window reads as several messages — `E37: No write since last
+        // change` in a window nobody asked in — so it goes to the canvas of the window with
+        // the focus, and the others clear theirs, the way the command line does.
+        let active = if self.canvases.contains_key(&self.focused_canvas) {
+            self.focused_canvas
+        } else {
+            DEFAULT_CANVAS
+        };
         let canvases: Vec<u64> = self.canvases.keys().copied().collect();
         for id in canvases {
-            self.draw_canvas_messages(id);
+            self.draw_canvas_messages(id, id == active);
         }
     }
 
-    /// Draws the message band of canvas `id`.
-    fn draw_canvas_messages(&mut self, id: u64) {
+    /// Draws the message band of canvas `id`, which shows the messages only when `active`.
+    fn draw_canvas_messages(&mut self, id: u64, active: bool) {
         let canvas = self.layout_canvas(id);
         if canvas.width == 0 || canvas.height == 0 {
             return;
         }
         let grid = message_grid(id);
 
-        if self.messages.is_empty() {
+        if self.messages.is_empty() || !active {
             self.close_chrome_strip(grid);
             return;
         }
@@ -3864,6 +3879,60 @@ pub fn start_editor_handler(
     EditorHandle { handler, commands }
 }
 
+/// Which canvases each command of a batch is drawn on.
+///
+/// A grid command belongs to the canvas that grid is laid out on, and everything else is the
+/// route's own state — styles, fonts, the mode, the command line, the cursor — which every
+/// canvas draws. Getting that split wrong is how three separate bugs looked the same: a command
+/// line on every window, strips landing in a window that never showed them, a cursor drawn by
+/// all of the windows at once. The decision lives here, away from the editor, where it can be
+/// tested without a server.
+///
+/// `canvases` is every canvas there is, `canvas_of` says which one holds a grid or a window, and
+/// `held` says whether this client knows a grid at all.
+fn route_commands(
+    batch: Vec<DrawCommand>,
+    canvases: Vec<u64>,
+    canvas_of: &dyn Fn(u64) -> u64,
+    held: &dyn Fn(u64) -> bool,
+) -> Vec<(u64, Vec<DrawCommand>)> {
+    let mut per_canvas: BTreeMap<u64, Vec<DrawCommand>> = BTreeMap::new();
+    for command in batch {
+        match &command {
+            DrawCommand::Window { grid_id, .. } => {
+                // A strip this client draws is routed by the canvas it was placed on. Without
+                // one it is a strip that has already been retired, and the base canvas is no
+                // place for it: it would be drawn into a window that never showed it, where
+                // its row covers whatever that window keeps there.
+                if is_chrome_grid(*grid_id) && !held(*grid_id) {
+                    trace!("dropping {command:?} for a strip no canvas holds");
+                    continue;
+                }
+                per_canvas.entry(canvas_of(*grid_id)).or_default().push(command);
+            }
+            // The cursor is the current window's, so only the canvas showing that window draws
+            // it. Handed to every canvas it is drawn on all of them, and moving in one OS
+            // window drags a block around the buffer the others show. The rest are told it is
+            // off: the copy a renderer holds is state, drawn again every frame, so staying
+            // silent would leave the block where it was.
+            DrawCommand::UpdateCursor(cursor) => {
+                let owner = canvas_of(cursor.parent_window_id);
+                for canvas in &canvases {
+                    let mut cursor = cursor.clone();
+                    cursor.enabled = cursor.enabled && *canvas == owner;
+                    per_canvas.entry(*canvas).or_default().push(DrawCommand::UpdateCursor(cursor));
+                }
+            }
+            _ => {
+                for canvas in &canvases {
+                    per_canvas.entry(*canvas).or_default().push(command.clone());
+                }
+            }
+        }
+    }
+    per_canvas.into_iter().collect()
+}
+
 /// Based on formula in https://graphicdesign.stackexchange.com/questions/62368/automatically-select-a-foreground-color-based-on-a-background-color
 /// Check if the color is light or dark
 fn is_light_color(color: &Color4f) -> bool {
@@ -3883,6 +3952,99 @@ fn window_theme_for_background(background_color: Option<Color4f>) -> Option<Them
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two canvases with one graph each: 7 on canvas 0 and 8 on canvas 1.
+    fn route(batch: Vec<DrawCommand>) -> Vec<(u64, Vec<DrawCommand>)> {
+        let canvas_of = |grid: u64| usize::from(grid == 8) as u64;
+        route_commands(batch, vec![0, 1], &canvas_of, &|_| true)
+    }
+
+    fn cursor(parent_window_id: u64) -> Cursor {
+        Cursor { parent_window_id, enabled: true, ..Cursor::default() }
+    }
+
+    /// The windows a batch draws on each canvas, by grid.
+    fn windows(routed: &[(u64, Vec<DrawCommand>)], canvas: u64) -> Vec<u64> {
+        routed
+            .iter()
+            .find(|(id, _)| *id == canvas)
+            .map(|(_, commands)| {
+                commands
+                    .iter()
+                    .filter_map(|command| match command {
+                        DrawCommand::Window { grid_id, .. } => Some(*grid_id),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The cursors a batch leaves on each canvas, enabled or not.
+    fn cursors(routed: &[(u64, Vec<DrawCommand>)], canvas: u64) -> Vec<bool> {
+        routed
+            .iter()
+            .find(|(id, _)| *id == canvas)
+            .map(|(_, commands)| {
+                commands
+                    .iter()
+                    .filter_map(|command| match command {
+                        DrawCommand::UpdateCursor(cursor) => Some(cursor.enabled),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn window_command(grid_id: u64) -> DrawCommand {
+        DrawCommand::Window { grid_id, command: WindowDrawCommand::Clear }
+    }
+
+    #[test]
+    fn a_grid_command_goes_to_the_canvas_that_lays_it_out() {
+        let routed = route(vec![window_command(7), window_command(8)]);
+
+        // The second OS window is the one that gets its own window, and the first is not
+        // sent the other's: that is the whole of the routing.
+        assert_eq!(vec![7], windows(&routed, 0));
+        assert_eq!(vec![8], windows(&routed, 1));
+    }
+
+    #[test]
+    fn a_cursor_names_the_window_it_belongs_to() {
+        let routed = route(vec![DrawCommand::UpdateCursor(cursor(8))]);
+
+        // Every canvas hears about it, because a renderer draws the copy it holds again every
+        // frame: the ones that are not the owner are told it is off, not left in the dark.
+        assert_eq!(vec![false], cursors(&routed, 0));
+        assert_eq!(vec![true], cursors(&routed, 1));
+    }
+
+    #[test]
+    fn a_route_wide_command_reaches_every_canvas() {
+        let routed = route(vec![DrawCommand::ModeChanged(EditorMode::Normal)]);
+
+        assert_eq!(2, routed.len());
+        for (_, commands) in &routed {
+            assert_eq!(1, commands.len());
+        }
+    }
+
+    #[test]
+    fn a_strip_no_canvas_holds_is_dropped_rather_than_drawn_on_the_base() {
+        // A retired strip: chrome grid 8 (a strip) that the client no longer has a canvas for.
+        let chrome = tabline_grid(8);
+        let routed = route_commands(
+            vec![window_command(chrome), window_command(7)],
+            vec![0, 1],
+            &|grid| usize::from(grid == 8) as u64,
+            &|grid| grid != chrome,
+        );
+
+        assert_eq!(vec![7], windows(&routed, 0));
+        assert!(windows(&routed, 1).is_empty());
+    }
 
     #[test]
     fn statusline_colors_become_a_render_style() {
