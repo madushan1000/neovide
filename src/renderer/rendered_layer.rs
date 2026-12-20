@@ -339,6 +339,7 @@ mod tests {
             grid_size: (20, 1),
             anchor_info: None,
             window_type: WindowType::Editor,
+            animate: false,
         });
         window.grid_current_position = GridPos::new(grid_left as f32, grid_top as f32);
         window

@@ -482,6 +482,13 @@ pub struct Editor {
     /// A strip can change canvas — the statusline of a window follows the window — and the
     /// pixels it left behind belong to the canvas it left, which is where they are cleared.
     chrome_canvas: HashMap<u64, u64>,
+    /// The title Neovim gave the session, which names the buffer the cursor is in.
+    window_title: String,
+    /// What each canvas's OS window was last told to call itself.
+    ///
+    /// A title is only sent when it changes: the window the cursor is in moves on every
+    /// cursor move, and a title per move is an event per move.
+    canvas_titles: HashMap<u64, String>,
     ext_windows: bool,
     /// Sizes already reported to Neovim, so an unchanged rectangle is not re-sent.
     reported_sizes: HashMap<u64, Size>,
@@ -632,6 +639,8 @@ impl Editor {
             canvas_of_grid: HashMap::new(),
             chrome,
             chrome_canvas: HashMap::new(),
+            window_title: "Neovide".to_string(),
+            canvas_titles: HashMap::new(),
             ext_windows,
             reported_sizes: HashMap::new(),
             statusline_band: StatuslineStyle::default(),
@@ -766,7 +775,8 @@ impl Editor {
                 if title.is_empty() {
                     title = "Neovide".to_string()
                 }
-                self.send_window_command(WindowCommand::TitleChanged(title));
+                self.window_title = title;
+                self.update_titles();
             }
             RedrawEvent::ModeInfoSet { cursor_modes } => {
                 tracy_zone!("EditorModeInfoSet");
@@ -1011,7 +1021,15 @@ impl Editor {
                 ..
             } => {
                 tracy_zone!("EditorWindowFloatPosition");
-                let anchor_type = if comp_index.is_some() {
+                // A composed float arrives with screen coordinates, which are cells of
+                // Neovim's own frame. Under a client-owned layout that frame is not the
+                // screen: this client moves windows itself, so Neovim's idea of where the
+                // anchor is goes stale the moment a separator is dragged, and a float placed
+                // there is left behind. The anchor and the offset it names are the parts that
+                // still describe the client's layout, so they win whenever the anchor is a
+                // window this client tiles.
+                let anchored_here = anchor_grid != BASE_GRID_ID;
+                let anchor_type = if comp_index.is_some() && !anchored_here {
                     WindowAnchor::Absolute
                 } else {
                     self.composition_order += 1;
@@ -1240,6 +1258,7 @@ impl Editor {
                     self.tabs.insert(window, kept);
                 }
                 self.draw_tabs();
+                self.update_titles();
             }
             RedrawEvent::TabRelease { window, from, to } => {
                 self.handle_tab_release(window, from, to);
@@ -1327,6 +1346,10 @@ impl Editor {
                 self.active_editor_grid = None;
             }
         }
+        // A float is not in any tree, so nothing above took its mapping away: left behind it
+        // would route a later use of the same grid — Neovim recycles them — to the canvas
+        // this one was on.
+        self.canvas_of_grid.remove(&grid);
         if let Some(window) = self.windows.remove(&grid) {
             window.close(&mut self.draw_command_batcher);
         }
@@ -1416,8 +1439,10 @@ impl Editor {
             // tree mirrors them: drift there would make `CTRL-W w` and the screen
             // disagree. None of them is a size the client has to invent — `Resize` is
             // the size the server would have used, and the rest are pure reordering.
-            WindowLayoutRequest::Resize { grid, width, height, .. } => {
-                let canvas = self.canvas_id_of(grid);
+            WindowLayoutRequest::Resize { grid, window, width, height } => {
+                let Some(canvas) = self.canvas_of_layout(window, grid) else {
+                    return;
+                };
                 if self.canvas_mut(canvas).layout.resize(grid, Size::new(width, height)) {
                     self.apply_layout();
                 }
@@ -1428,27 +1453,47 @@ impl Editor {
                 }
                 self.apply_layout();
             }
-            WindowLayoutRequest::Move { grid, flags, .. } => {
-                let canvas = self.canvas_id_of(grid);
+            WindowLayoutRequest::Move { grid, window, flags } => {
+                let Some(canvas) = self.canvas_of_layout(window, grid) else {
+                    return;
+                };
                 if let Some(edge) = Edge::from_flags(flags)
                     && self.canvas_mut(canvas).layout.move_to_edge(grid, edge)
                 {
                     self.apply_layout();
                 }
             }
-            WindowLayoutRequest::Exchange { grid, count, .. } => {
-                let canvas = self.canvas_id_of(grid);
+            WindowLayoutRequest::Exchange { grid, window, count } => {
+                let Some(canvas) = self.canvas_of_layout(window, grid) else {
+                    return;
+                };
                 if self.canvas_mut(canvas).layout.exchange(grid, count) {
                     self.apply_layout();
                 }
             }
-            WindowLayoutRequest::Rotate { grid, direction, count, .. } => {
-                let canvas = self.canvas_id_of(grid);
+            WindowLayoutRequest::Rotate { grid, window, direction, count } => {
+                let Some(canvas) = self.canvas_of_layout(window, grid) else {
+                    return;
+                };
                 if self.canvas_mut(canvas).layout.rotate(grid, direction, count) {
                     self.apply_layout();
                 }
             }
         }
+    }
+
+    /// The canvas that holds `window`, for a layout request Neovim addressed to it.
+    ///
+    /// Addressed by window, not by the grid the window draws into: a resize hands the window
+    /// a new grid, so the grid is no key to the canvas it belongs on. A window no canvas
+    /// holds is one this client has not placed; the request is dropped and reported rather
+    /// than applied to the base canvas, which would move a window that is not there.
+    fn canvas_of_layout(&self, window: u64, grid: u64) -> Option<u64> {
+        let canvas = self.canvas_holding(window);
+        if canvas.is_none() {
+            debug!("layout request for window {window} (grid {grid}), which no canvas holds");
+        }
+        canvas
     }
 
     /// The grid Neovim draws `window` into, if the client has it in a layout.
@@ -1586,6 +1631,10 @@ impl Editor {
         if self.focused_canvas == canvas {
             self.focused_canvas = DEFAULT_CANVAS;
         }
+        self.canvas_titles.remove(&canvas);
+        // Nothing is left to show a grid that was only here, and the id will come back: a
+        // mapping kept for it would route a later window's draws to a canvas that is gone.
+        self.canvas_of_grid.retain(|_, held| *held != canvas);
         self.cmdline_drawn.remove(&canvas);
         self.cmdline_closing.remove(&canvas);
         // The strips of this canvas are drawn on it, and every one of them would stay on
@@ -1690,13 +1739,7 @@ impl Editor {
             EditorCommand::FocusCanvas { canvas } => {
                 // The command line follows the window being typed in, whether or not
                 // Neovim's current window has to change for that.
-                if self.focused_canvas != canvas {
-                    self.focused_canvas = canvas;
-                    self.draw_footer();
-                    // A message is read where it was provoked, so the band follows the focus
-                    // the same way the line does.
-                    self.draw_messages();
-                }
+                self.take_focus(canvas);
                 let Some(target) =
                     self.canvases.get(&canvas).and_then(|canvas| canvas.layout.focus_target())
                 else {
@@ -1776,12 +1819,14 @@ impl Editor {
         // is. The text comes from the cache: asking Neovim here would be an RPC per layout
         // pass, and every RPC can dirty the screen, which is a loop rather than a refresh
         // (`refresh_statuslines` throttles it, from `Flush`).
+        self.reposition_floats();
         self.refresh_statuslines();
         self.refresh_tabs();
         self.draw_tabs();
         self.draw_statuslines();
         self.draw_footer();
         self.draw_messages();
+        self.update_titles();
     }
 
     /// Places the windows of canvas `id`, and tells Neovim the sizes it chose.
@@ -1940,6 +1985,7 @@ impl Editor {
             drawn.current = buffer;
         }
         self.draw_tabs_now();
+        self.update_titles();
     }
 
     /// Acts on the release that ends a press on the tab strip over `window`.
@@ -2625,6 +2671,74 @@ impl Editor {
         }
     }
 
+    /// Makes `canvas` the one whose chrome the client draws: the command line, the message
+    /// band, and the title that names what it holds.
+    ///
+    /// Only the drawing follows. Which Neovim window is current stays Neovim's to say, and
+    /// which OS window has the keyboard stays the compositor's.
+    fn take_focus(&mut self, canvas: u64) {
+        if self.focused_canvas == canvas {
+            return;
+        }
+        self.focused_canvas = canvas;
+        self.draw_footer();
+        // A message is read where it was provoked, so the band follows the focus the same
+        // way the line does.
+        self.draw_messages();
+    }
+
+    /// Follows the window Neovim moved its cursor into, when it is on another canvas.
+    ///
+    /// `CTRL-W w` cycles every window of the tabpage, and a quickfix or LSP jump lands
+    /// wherever the file opens: either can leave the current window in an OS window the user
+    /// is not typing in. The cursor was the only thing that followed — the command line and
+    /// the band stayed behind, so a `:` opened in one window and the text went to another.
+    /// The chrome follows the cursor now, and the OS window is asked to come forward, which
+    /// on Wayland is only ever a request (see `WindowCommand::FocusWindow`).
+    fn follow_current_window(&mut self) {
+        let Some(grid) = self.current_grid else {
+            return;
+        };
+        let canvas = self.canvas_id_of(grid);
+        if canvas == self.focused_canvas || !self.canvases.contains_key(&canvas) {
+            return;
+        }
+        trace!("window {grid} took the cursor on canvas {canvas}: following it");
+        self.take_focus(canvas);
+        self.send_canvas_command(canvas, WindowCommand::FocusWindow);
+    }
+
+    /// Tells each OS window what to call itself.
+    ///
+    /// The title Neovim writes names the buffer of the window the cursor is in, and every OS
+    /// window used to wear it: two windows read as the same buffer, and the one being edited
+    /// was not the one named. A canvas that does not hold that window names the buffer its own
+    /// tab strip is on instead, which is what a window title is for.
+    fn update_titles(&mut self) {
+        let current = self.canvas_id_of(self.current_grid.unwrap_or_default());
+        let canvases: Vec<u64> = self.canvases.keys().copied().collect();
+        for id in canvases {
+            let title = if id == current {
+                self.window_title.clone()
+            } else {
+                self.canvas_title(id).unwrap_or_else(|| self.window_title.clone())
+            };
+            if self.canvas_titles.get(&id) == Some(&title) {
+                continue;
+            }
+            self.canvas_titles.insert(id, title.clone());
+            self.send_canvas_command(id, WindowCommand::TitleChanged(title));
+        }
+    }
+
+    /// What canvas `id` should be called: the buffer its own current tab is on.
+    ///
+    /// A canvas with nothing on it yet has no name to give, and falls back to the session's.
+    fn canvas_title(&self, id: u64) -> Option<String> {
+        let window = self.canvases.get(&id)?.layout.focus_target()?;
+        group_title(self.tab_windows.get(&window)?, self.tab_current.get(&window).copied())
+    }
+
     /// Takes the message band away, because the user has moved on.
     ///
     /// Neovim only sends `msg_clear` when the whole screen is cleared, so the lifetime of a
@@ -2912,7 +3026,7 @@ impl Editor {
         let size = (size.width, size.height);
         let position = (rect.min.x as f64, rect.min.y as f64);
         if let Some(strip) = self.windows.get_mut(&grid) {
-            strip.position(&mut self.draw_command_batcher, None, size, position);
+            strip.position(&mut self.draw_command_batcher, None, size, position, false);
         } else {
             let strip = Window::new(
                 grid,
@@ -2985,8 +3099,12 @@ impl Editor {
     }
 
     fn set_window_position(&mut self, grid: u64, layout: TiledWindowLayout) {
+        // A drag is the pointer writing the boundary: the cells are already where the user put
+        // them, so easing into place would show the pane trailing the separator by the animation
+        // length on every step.
+        let animate = self.gutter_drag.is_none();
         if let Some(window) = self.windows.get_mut(&grid) {
-            window.position_tiled(&mut self.draw_command_batcher, layout);
+            window.position_tiled(&mut self.draw_command_batcher, layout, animate);
         } else {
             let new_window = Window::new_tiled(grid, layout, &mut self.draw_command_batcher);
             self.windows.insert(grid, new_window);
@@ -3004,6 +3122,13 @@ impl Editor {
             warn!("NeoVim requested a window to float relative to itself. This is not supported.");
             return;
         }
+
+        // A float is drawn by this client over the window it hangs off, so it belongs on
+        // that window's canvas: left out of the routing it fell back to the base canvas and
+        // a hover in a torn-off window opened over the base one. A float the server composes
+        // itself hangs off the base grid, which is the base canvas.
+        let float_canvas = self.canvas_id_of(anchor.anchor_grid_id);
+        self.canvas_of_grid.insert(grid, float_canvas);
 
         let parent_position = self.get_window_top_left(anchor.anchor_grid_id);
         if let Some(window) = self.windows.get_mut(&grid) {
@@ -3050,10 +3175,72 @@ impl Editor {
                 Some(anchor),
                 (width, height),
                 (left, top),
+                self.gutter_drag.is_none(),
             );
             window.show(&mut self.draw_command_batcher);
         } else {
             error!("Attempted to float window that does not exist.");
+        }
+    }
+
+    /// Where a float hangs, given its anchor's current rectangle.
+    ///
+    /// `None` when there is nothing to recompute: the window is not a float, or the server
+    /// composes it itself in base-grid cells, and the base grid does not move.
+    fn float_top_left(&self, grid: u64) -> Option<(f64, f64)> {
+        let window = self.windows.get(&grid)?;
+        let anchor = window.anchor_info.clone()?;
+        if anchor.anchor_type == WindowAnchor::Absolute {
+            return None;
+        }
+        let (mut left, mut top) = anchor.anchor_type.modified_top_left(
+            anchor.anchor_left,
+            anchor.anchor_top,
+            window.get_width(),
+            window.get_height(),
+        );
+        if let Some((parent_left, parent_top)) = self.get_window_top_left(anchor.anchor_grid_id) {
+            left += parent_left;
+            top += parent_top;
+        }
+        Some((left, top))
+    }
+
+    /// Puts every float back on its anchor, after the layout moved one.
+    ///
+    /// A tiled window is moved by this client, and Neovim has nothing to redraw when it is, so
+    /// it never re-sends `win_float_pos`: a hover or a signature left where it opened while the
+    /// window under it moved — a separator drag, `CTRL-W =`, a pane closed beside it. The anchor
+    /// is stored with the float, so the place can be worked out again from the tree.
+    fn reposition_floats(&mut self) {
+        let floats: Vec<u64> = self
+            .windows
+            .iter()
+            .filter(|(_, window)| window.anchor_info.is_some())
+            .map(|(grid, _)| *grid)
+            .collect();
+        for grid in floats {
+            let Some((anchor, width, height, left, top)) =
+                self.windows.get(&grid).and_then(|window| {
+                    let anchor = window.anchor_info.clone()?;
+                    let (left, top) = self.float_top_left(grid)?;
+                    Some((anchor, window.get_width(), window.get_height(), left, top))
+                })
+            else {
+                continue;
+            };
+            if let Some(window) = self.windows.get_mut(&grid) {
+                if window.get_grid_position() != (left, top) {
+                    trace!("float {grid} follows its anchor to {left},{top}");
+                }
+                window.position(
+                    &mut self.draw_command_batcher,
+                    Some(anchor),
+                    (width, height),
+                    (left, top),
+                    false,
+                );
+            }
         }
     }
 
@@ -3092,6 +3279,7 @@ impl Editor {
                 Some(anchor_info),
                 (parent_width, window.get_height()),
                 (0.0, grid_top as f64),
+                false,
             );
             window.show(&mut self.draw_command_batcher);
         } else {
@@ -3137,6 +3325,9 @@ impl Editor {
     }
 
     fn set_cursor_position(&mut self, grid: u64, grid_left: u64, grid_top: u64) {
+        // Entering a window can move which canvas the title belongs to, and the cursor moves
+        // far more often than the window it is in changes.
+        let entered = self.current_grid != Some(grid);
         if self.ext_windows
             && self.canvases.values().any(|canvas| canvas.layout.window(grid).is_some())
         {
@@ -3151,6 +3342,10 @@ impl Editor {
             {
                 canvas.layout.mark_current(window);
             }
+        }
+        if entered {
+            self.update_titles();
+            self.follow_current_window();
         }
         let mut window = self.windows.get_mut(&grid);
         if let Some(window) = &mut window
@@ -3788,6 +3983,17 @@ impl Editor {
     }
 }
 
+/// The name a group's OS window should show: the buffer its current tab is on.
+///
+/// `current` is the buffer the group last reported, which is ahead of the tab reply when a
+/// switch has only just happened; the reply's own current is the fallback. The name is the
+/// one the tab draws, so the window and its strip cannot disagree about which buffer that is.
+fn group_title(tabs: &WindowTabs, current: Option<u64>) -> Option<String> {
+    let buffer = current.unwrap_or(tabs.current);
+    let tab = tabs.tabs.iter().find(|tab| tab.buffer == buffer)?;
+    Some(if tab.modified { format!("{} [+]", tab.name) } else { tab.name.clone() })
+}
+
 /// Turns styled text into the cells a strip draws.
 ///
 /// Attribute 0 is Neovim's "default": a cell with no style of its own.
@@ -4119,6 +4325,39 @@ mod tests {
 
     fn tab(name: &str, modified: bool) -> BufferTab {
         BufferTab { buffer: 1, name: name.to_string(), modified }
+    }
+
+    fn group_of(entries: &[(u64, &str, bool)], current: u64) -> WindowTabs {
+        WindowTabs {
+            window: 1000,
+            current,
+            tabs: entries
+                .iter()
+                .map(|(buffer, name, modified)| BufferTab {
+                    buffer: *buffer,
+                    name: name.to_string(),
+                    modified: *modified,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_window_is_named_after_the_buffer_its_own_tab_is_on() {
+        let group = group_of(&[(1, "a.txt", false), (2, "b.txt", false)], 2);
+
+        assert_eq!(Some("b.txt".to_string()), group_title(&group, None));
+        // The group reported the switch before the strip's reply caught up.
+        assert_eq!(Some("a.txt".to_string()), group_title(&group, Some(1)));
+        // A buffer the strip no longer lists leaves the session's title to name the window.
+        assert_eq!(None, group_title(&group, Some(9)));
+    }
+
+    #[test]
+    fn a_window_that_is_not_the_current_one_marks_its_unsaved_buffer() {
+        let group = group_of(&[(1, "a.txt", true)], 1);
+
+        assert_eq!(Some("a.txt [+]".to_string()), group_title(&group, None));
     }
 
     #[test]

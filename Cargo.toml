@@ -245,3 +245,10 @@ incremental = true
 inherits = "release"
 debug = true
 strip = false
+
+# The patched winit, from a checkout next to this one: `focus_window()` on Wayland asks the
+# compositor to activate the window with the serial of the input that asked for it, which
+# upstream does not do yet (winit#3633, winit#4782). Kept as a path rather than vendored so the
+# patch can be pushed as its own repository.
+[patch.crates-io]
+winit = { path = "../winit" }

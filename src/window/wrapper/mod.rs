@@ -32,7 +32,6 @@ use winit::keyboard::PhysicalKey;
 use winit::window::Cursor;
 use winit::window::Fullscreen;
 use winit::window::Theme;
-use winit::window::UserAttentionType;
 use winit::window::Window;
 use winit::window::WindowId;
 
@@ -586,15 +585,11 @@ impl WinitWindowWrapper {
             WindowCommand::ListAvailableFonts => self.send_font_names(target_window_id),
             WindowCommand::FocusWindow => {
                 if let Some(route) = &self.views.get(&target_window_id) {
-                    let window = &route.window.winit_window;
-                    match window.window_handle().map(|handle| handle.as_raw()) {
-                        Ok(RawWindowHandle::Wayland(_)) => {
-                            // focus_window does nothing on wayland
-                            // request activation and let the compositor decide whether to focus us
-                            window.request_user_attention(Some(UserAttentionType::Informational));
-                        }
-                        _ => window.focus_window(),
-                    }
+                    // The compositor decides either way. Wayland needs the patched winit to
+                    // present the serial of the input that asked for this (see the
+                    // `[patch.crates-io]` note in `Cargo.toml`); it is still a request, and a
+                    // compositor that will not raise on it leaves the window where it is.
+                    route.window.winit_window.focus_window();
                 }
 
                 #[cfg(target_os = "macos")]

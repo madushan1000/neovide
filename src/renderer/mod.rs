@@ -936,6 +936,7 @@ mod tests {
                 grid_size: (20, 4),
                 anchor_info: None,
                 window_type: WindowType::Editor,
+                animate: false,
             });
 
             let grid_scale = renderer.grid_renderer.grid_scale;

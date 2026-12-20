@@ -59,6 +59,10 @@ pub enum WindowDrawCommand {
         grid_size: (u64, u64),
         anchor_info: Option<AnchorInfo>,
         window_type: WindowType,
+        /// Whether the move may slide into place. A window the client is moving under the
+        /// pointer must not: the boundary is already there, and a 150 ms ease reads as the
+        /// pane trailing behind the drag.
+        animate: bool,
     },
     DrawLine {
         row: usize,
@@ -769,7 +773,13 @@ impl RenderedWindow {
 
     pub fn handle_window_draw_command(&mut self, draw_command: WindowDrawCommand) {
         match draw_command {
-            WindowDrawCommand::Position { grid_position, grid_size, anchor_info, window_type } => {
+            WindowDrawCommand::Position {
+                grid_position,
+                grid_size,
+                anchor_info,
+                window_type,
+                animate,
+            } => {
                 tracy_zone!("position_cmd", 0);
 
                 self.valid = true;
@@ -780,8 +790,15 @@ impl RenderedWindow {
                     GridPos::<f64>::from(grid_position).try_cast().unwrap();
 
                 if self.grid_destination != grid_position {
-                    if self.grid_start_position.x.abs() > f32::EPSILON
-                        || self.grid_start_position.y.abs() > f32::EPSILON
+                    log::trace!(
+                        "grid {} moves to {:?} from {:?}, animate {animate}",
+                        self.id,
+                        grid_position,
+                        self.grid_current_position
+                    );
+                    if animate
+                        && (self.grid_start_position.x.abs() > f32::EPSILON
+                            || self.grid_start_position.y.abs() > f32::EPSILON)
                     {
                         self.position_t = 0.0; // Reset animation as we have a new destination.
                         self.grid_start_position = self.grid_current_position;
@@ -1375,9 +1392,42 @@ mod tests {
             grid_size,
             anchor_info: None,
             window_type: WindowType::Editor,
+            animate: false,
         });
         window.grid_current_position = GridPos::new(0.0, top as f32);
         window
+    }
+
+    fn moved_to(window: &mut RenderedWindow, left: f64, top: f64, animate: bool) {
+        window.handle_window_draw_command(WindowDrawCommand::Position {
+            grid_position: (left, top),
+            grid_size: (20, 4),
+            anchor_info: None,
+            window_type: WindowType::Editor,
+            animate,
+        });
+    }
+
+    #[test]
+    fn a_move_that_may_not_animate_arrives_at_once() {
+        let mut window = positioned_rendered_window(BASE_GRID_ID, 1.0, (20, 4));
+
+        moved_to(&mut window, 5.0, 1.0, false);
+
+        assert_eq!(window.position_t, 2.0);
+        assert_eq!(window.grid_start_position, GridPos::new(5.0, 1.0));
+        assert_eq!(window.grid_destination, GridPos::new(5.0, 1.0));
+    }
+
+    #[test]
+    fn a_move_that_may_animate_starts_where_the_window_is() {
+        let mut window = positioned_rendered_window(BASE_GRID_ID, 1.0, (20, 4));
+
+        moved_to(&mut window, 5.0, 1.0, true);
+
+        assert_eq!(window.position_t, 0.0);
+        assert_eq!(window.grid_start_position, GridPos::new(0.0, 1.0));
+        assert_eq!(window.grid_destination, GridPos::new(5.0, 1.0));
     }
 
     #[test]
@@ -1648,6 +1698,7 @@ mod tests {
                 grid_size: (10, 2),
                 anchor_info: None,
                 window_type: WindowType::Editor,
+                animate: false,
             });
             self.popup.grid_current_position = GridPos::new(0.0, current);
         }

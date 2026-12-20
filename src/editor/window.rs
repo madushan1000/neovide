@@ -168,7 +168,7 @@ impl Window {
             viewport_top_margin: 0,
             viewport_bottom_margin: 0,
         };
-        window.send_updated_position(draw_command_batcher);
+        window.send_updated_position(draw_command_batcher, false);
         window
     }
 
@@ -233,7 +233,12 @@ impl Window {
         self.window_type = WindowType::Editor;
     }
 
-    pub fn position_tiled(&mut self, batcher: &mut DrawCommandBatcher, layout: TiledWindowLayout) {
+    pub fn position_tiled(
+        &mut self,
+        batcher: &mut DrawCommandBatcher,
+        layout: TiledWindowLayout,
+        animate: bool,
+    ) {
         self.set_tiled_layout(layout);
         // The grid's contents and size are owned by grid_resize. Neovim can emit win_pos with a
         // window size that the grid has not been reallocated to yet, e.g. a temporary `:split`
@@ -244,6 +249,7 @@ impl Window {
             None,
             (self.get_width(), self.get_height()),
             (layout.rect.min.x as f64, layout.rect.min.y as f64),
+            animate,
         );
 
         self.show(batcher);
@@ -253,7 +259,7 @@ impl Window {
         batcher.queue(DrawCommand::Window { grid_id: self.grid_id, command });
     }
 
-    fn send_updated_position(&self, batcher: &mut DrawCommandBatcher) {
+    fn send_updated_position(&self, batcher: &mut DrawCommandBatcher, animate: bool) {
         self.send_command(
             batcher,
             WindowDrawCommand::Position {
@@ -261,6 +267,7 @@ impl Window {
                 grid_size: (self.grid.width as u64, self.grid.height as u64),
                 anchor_info: self.anchor_info.clone(),
                 window_type: self.window_type,
+                animate,
             },
         );
     }
@@ -308,6 +315,7 @@ impl Window {
         anchor_info: Option<AnchorInfo>,
         grid_size: (u64, u64),
         grid_position: (f64, f64),
+        animate: bool,
     ) {
         self.grid.resize((grid_size.0 as usize, grid_size.1 as usize));
         self.anchor_info = anchor_info;
@@ -315,12 +323,12 @@ impl Window {
             self.tiled_layout = None;
         }
         self.grid_position = grid_position;
-        self.send_updated_position(batcher);
+        self.send_updated_position(batcher, animate);
     }
 
     pub fn resize(&mut self, batcher: &mut DrawCommandBatcher, new_size: (u64, u64)) {
         self.grid.resize((new_size.0 as usize, new_size.1 as usize));
-        self.send_updated_position(batcher);
+        self.send_updated_position(batcher, true);
     }
 
     fn modify_grid(
@@ -747,10 +755,10 @@ mod tests {
         };
 
         // Temporary split: win_pos reports half the height, without a grid_resize.
-        window.position_tiled(&mut batcher, layout(2, 2));
+        window.position_tiled(&mut batcher, layout(2, 2), true);
         assert_eq!(window.get_grid_position(), (0.0, 2.0));
         // The split is closed again before Neovim redraws the window.
-        window.position_tiled(&mut batcher, layout(0, 4));
+        window.position_tiled(&mut batcher, layout(0, 4), true);
 
         assert_eq!(window.get_height(), 4);
         let rows: Vec<_> = (0..4).map(|row| window.row_cells(row).unwrap().concat()).collect();
