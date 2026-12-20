@@ -516,6 +516,13 @@ pub struct Editor {
     /// Strips whose cells were painted blank in the last batch, with the canvas each was
     /// drawn on: the window itself can be closed a batch later without losing the clear.
     chrome_closing: Vec<(u64, u64)>,
+    /// Windows Neovim closed, with the canvas their last cells were drawn on.
+    ///
+    /// A closed window's grid is unmapped as it goes, and the mapping is how a draw command
+    /// finds its canvas: removed too early, the `Close` that takes the window's pixels away
+    /// was routed to the base canvas and the canvas that showed it kept drawing the dead
+    /// pane. The mapping stays until that batch has been sent.
+    windows_closing: Vec<(u64, u64)>,
     /// A drag in progress on a separator, and the size it started from.
     gutter_drag: Option<GutterDragState>,
     /// Style ids this client handed out, so the same colours reuse one id.
@@ -695,6 +702,7 @@ impl Editor {
             separator_fill: "│".to_string(),
             separator_strips: HashMap::new(),
             chrome_closing: Vec::new(),
+            windows_closing: Vec::new(),
             gutter_drag: None,
             chrome_styles: HashMap::new(),
             next_chrome_style: 0,
@@ -1403,6 +1411,16 @@ impl Editor {
                     self.drop_canvas(canvas);
                 }
             }
+            // `remove_from_canvas` drops the mapping the `Close` queued below is routed by,
+            // and a grid the client does not hold falls back to the base canvas: the close
+            // then lands on a canvas that never drew the window, and the pixels stay on the
+            // one that did, drawn over whatever is under them until that window is redrawn.
+            // Only the canvas that has the pixels can clear them, so the mapping goes back
+            // for the one batch the close needs (see `windows_closing`). A canvas that was
+            // dropped has none, and the base canvas is not the answer for its grids.
+            if self.canvases.contains_key(&canvas) {
+                self.canvas_of_grid.insert(grid, canvas);
+            }
         }
         #[cfg(target_os = "macos")]
         {
@@ -1419,8 +1437,11 @@ impl Editor {
         }
         // A float is not in any tree, so nothing above took its mapping away: left behind it
         // would route a later use of the same grid — Neovim recycles them — to the canvas
-        // this one was on.
-        self.canvas_of_grid.remove(&grid);
+        // this one was on. The mapping itself outlives this call by one batch (see
+        // `windows_closing`), because the `Close` queued below is routed by it.
+        if let Some(canvas) = self.canvas_of_grid.get(&grid).copied() {
+            self.windows_closing.push((grid, canvas));
+        }
         if let Some(window) = self.windows.remove(&grid) {
             window.close(&mut self.draw_command_batcher);
         }
@@ -3348,6 +3369,15 @@ impl Editor {
                 canvas,
                 vec![DrawCommand::Window { grid_id: grid, command: WindowDrawCommand::Close }],
             );
+        }
+        // The batch that closed these windows has been sent, so the mapping those closes were
+        // routed by can go. A grid Neovim has already handed to another window keeps that
+        // window's mapping: it is a live window again, not a life that ended.
+        for (grid, canvas) in std::mem::take(&mut self.windows_closing) {
+            if self.canvas_of_grid.get(&grid) == Some(&canvas) && !self.windows.contains_key(&grid)
+            {
+                self.canvas_of_grid.remove(&grid);
+            }
         }
     }
 
