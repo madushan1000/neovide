@@ -22,12 +22,14 @@ use crate::bridge::NeovimHandler;
 use crate::bridge::ParallelCommand;
 use crate::bridge::RedrawEvent;
 use crate::bridge::SerialCommand;
+use crate::bridge::TabDrag;
 use crate::bridge::send_ui;
 use crate::cmd_line::CmdLineSettings;
 use crate::editor::CHROME_GRID_BASE;
 use crate::editor::TABLINE_GRID_BASE;
 use crate::editor::WindowType;
 use crate::editor::is_chrome_grid;
+use crate::editor::is_drag_pill_grid;
 use crate::editor::is_separator_grid;
 use crate::editor::is_statusline_grid;
 use crate::editor::is_tabline_grid;
@@ -64,7 +66,11 @@ fn window_under_pointer<'b>(
     if neovim_finds_window {
         Some(full_region)
     } else {
-        regions.iter().rfind(|details| details.region.contains(&position))
+        // The pill a dragged tab is carried in is drawn over everything, so it would
+        // answer for whatever it covers: a drop sees the strip underneath it.
+        regions
+            .iter()
+            .rfind(|details| !is_drag_pill_grid(details.id) && details.region.contains(&position))
     }
 }
 
@@ -254,6 +260,26 @@ pub struct MouseManager {
     tab_press: Option<TabPress>,
     /// Whether that press left this OS window, which turns a pick into a tear-off.
     tab_left_window: bool,
+    /// Whether the compositor carries the pressed tab, which it does once the pill left the
+    /// canvas: from then on the release is the compositor's, and no pointer event is ours.
+    tab_carried_by_compositor: bool,
+    /// Whether that tab may be torn off into an OS window opened for it, as the editor said
+    /// when the pill left the canvas.
+    ///
+    /// False until it says otherwise: a press on the empty part of the strip picks no tab, and
+    /// nothing about it may open a window.
+    tab_may_tear_off: bool,
+}
+
+/// A tab a drag carried out of its window, as it was let go of.
+#[derive(Clone, Copy, Debug)]
+pub struct DroppedTab {
+    /// The group whose strip the tab came from.
+    pub window: u64,
+    /// The column of that strip it was picked at.
+    pub column: u64,
+    /// Whether it may be torn off into an OS window opened for it.
+    pub may_tear_off: bool,
 }
 
 /// A press on a tab, as the strip was drawn: which group and which column.
@@ -287,6 +313,8 @@ impl MouseManager {
             drag_left_window: false,
             tab_press: None,
             tab_left_window: false,
+            tab_carried_by_compositor: false,
+            tab_may_tear_off: false,
         }
     }
 
@@ -312,13 +340,36 @@ impl MouseManager {
     ///
     /// Only a press that left the window counts: a press that ends on the strip is a pick,
     /// and the editor has already been told about it.
-    pub fn take_dropped_tab(&mut self) -> Option<(u64, u64)> {
-        if !self.tab_left_window {
+    pub fn take_dropped_tab(&mut self) -> Option<DroppedTab> {
+        // A tab the compositor carries has left the window the moment it is handed over, so
+        // the press counts as out of the window without a pointer event saying so.
+        if !self.tab_left_window && !self.tab_carried_by_compositor {
             return None;
         }
+        let may_tear_off = self.tab_may_tear_off;
         self.tab_left_window = false;
-        self.tab_press.take().map(|press| (press.window, press.column))
+        self.tab_carried_by_compositor = false;
+        self.tab_may_tear_off = false;
+        self.tab_press.take().map(|press| DroppedTab {
+            window: press.window,
+            column: press.column,
+            may_tear_off,
+        })
     }
+
+    /// Records where the pressed tab may go, as the editor said when the pill left the canvas.
+    pub fn hold_tab_tear_off(&mut self, may_tear_off: bool) {
+        self.tab_may_tear_off = may_tear_off;
+    }
+
+    /// Whether the compositor carries the pressed tab, so no pointer event is this window's.
+    pub fn carries_tab(&self) -> bool { self.tab_carried_by_compositor }
+
+    /// Records that the compositor carries the pressed tab from here on.
+    ///
+    /// The compositor holds the pointer for the whole drag, so the window it started in gets
+    /// no pointer events until the drag ends: neither a move that leaves it nor the release.
+    pub fn carry_tab_with_compositor(&mut self) { self.tab_carried_by_compositor = true; }
 
     fn request_cursor_visible(&mut self, window: &Window) {
         window.set_cursor_visible(true);
@@ -482,10 +533,15 @@ impl MouseManager {
         self.window_position = position;
 
         // A tab dragged off the strip leaves the window: the release then tears it off into
-        // one of its own. Coming back before letting go is a pick again.
+        // one of its own. Coming back before letting go is a pick again. The pill follows the
+        // pointer out as far as the canvas goes, which the client decides: it is told where
+        // the pointer is, wherever that is.
         if self.tab_press.is_some() {
             let inside = relative_window_rect.contains(&position);
             self.tab_left_window = !inside;
+            let scale = *editor_state.grid_scale;
+            neovim_handler
+                .send_redraw_event(RedrawEvent::TabDrag(TabDrag::Move { at: position / scale }));
             if !inside {
                 return MessageSelectionEvent::Outside;
             }
@@ -683,11 +739,22 @@ impl MouseManager {
         // back to a buffer.
         if is_tabline_grid(details.id) {
             if down {
-                self.tab_press = details.id.checked_sub(TABLINE_GRID_BASE).map(|window| TabPress {
+                let press = details.id.checked_sub(TABLINE_GRID_BASE).map(|window| TabPress {
                     window,
                     column: strip_cell(self.window_position, details.region.min, scale),
                 });
+                self.tab_press = press;
                 self.tab_left_window = false;
+                if let Some(press) = press {
+                    // What the drag carries is the tab under the press, drawn by the editor
+                    // where the pointer is: the strip is the client's, so the feedback that a
+                    // tab was lifted off it is too.
+                    neovim_handler.send_redraw_event(RedrawEvent::TabDrag(TabDrag::Press {
+                        window: press.window,
+                        column: press.column,
+                        at: self.window_position / scale,
+                    }));
+                }
             }
             return;
         }
@@ -778,6 +845,9 @@ impl MouseManager {
                 from: press.column,
                 to: self.strip_under_pointer(editor_state),
             });
+            // The tab is let go of: whatever the release did with it, the pill has no reason
+            // to stay where the pointer left it.
+            neovim_handler.send_redraw_event(RedrawEvent::TabDrag(TabDrag::End));
             return;
         }
 
@@ -1164,11 +1234,14 @@ impl MouseManager {
         // here, and it is the tear-off. Losing the focus or leaving without having left the
         // window ends the press as a pick that went nowhere.
         if self.tab_press.is_some()
+            && !self.tab_carried_by_compositor
             && !(matches!(event, WindowEvent::CursorLeft { .. }) && self.tab_left_window)
             && matches!(event, WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false))
         {
             self.tab_press = None;
             self.tab_left_window = false;
+            // The press is over with nothing to carry: the pill must not outlive it.
+            neovim_handler.send_redraw_event(RedrawEvent::TabDrag(TabDrag::End));
         }
         if matches!(event, WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false))
             && let Some(press) = self.separator_drag.take()

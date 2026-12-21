@@ -639,6 +639,9 @@ pub enum RedrawEvent {
     /// The tabs of the client's editor groups, in reply to
     /// [`crate::bridge::ParallelCommand::Tabs`].
     Tabs(Tabs),
+    /// A tab held and dragged off its strip. Not a server event: the strip and the tabs on
+    /// it belong to the client, so what is carried is drawn by the client too.
+    TabDrag(TabDrag),
     /// The release that ends a press on one of the client's own tab strips.
     /// Not a server event: the strip and the tabs on it belong to the client.
     ///
@@ -690,6 +693,26 @@ pub enum GutterDrag {
     Move { columns: i64, rows: i64 },
     /// The pointer came up, or the drag was lost.
     Release,
+}
+
+/// A tab held and dragged, as the strip drew it.
+///
+/// What the drag carries is the tab's title, drawn as a small pill where the pointer is: the
+/// strip and its tabs are the client's, so the feedback that one of them is being carried is
+/// too. The pill lives on the canvas of the strip it was lifted from, and a pointer that
+/// leaves that canvas pins it to the edge it left by — the release, not the pointer, is what
+/// says where the tab goes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TabDrag {
+    /// The pointer went down on `column` of the strip of editor window `window`, at `at`.
+    ///
+    /// Positions are in canvas cells and may be outside the canvas: it is where the pointer
+    /// is, not where the pill ends up.
+    Press { window: u64, column: u64, at: GridPos<f32> },
+    /// The pointer moved to `at`, in canvas cells.
+    Move { at: GridPos<f32> },
+    /// The pointer came up, or the drag was lost.
+    End,
 }
 
 /// Buffer identity and scrollbar eligibility reported for a Neovim window.

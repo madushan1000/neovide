@@ -72,6 +72,7 @@ use crate::bridge::StatuslineRun;
 use crate::bridge::StatuslineStyle;
 use crate::bridge::StyledContent;
 use crate::bridge::TabCommand;
+use crate::bridge::TabDrag;
 use crate::bridge::WindowAnchor;
 use crate::bridge::WindowLayoutRequest;
 use crate::bridge::WindowTabs;
@@ -174,6 +175,43 @@ struct GutterDragState {
     start_size: u64,
 }
 
+/// The pill a dragged tab is drawn in: its title, carried under the pointer.
+///
+/// The cells are the strip's own, copied when the tab is picked, so the pill reads as the
+/// tab does — same title, same close glyph, same colours. Only its position changes while it
+/// is carried, which is one `Position` command: the cells are drawn once.
+#[derive(Clone, Debug, PartialEq)]
+struct TabPill {
+    canvas: u64,
+    /// How far into the pill the pointer holds it, in cells, so it does not jump on pick.
+    grab: u64,
+    /// Where the pointer was last seen, in canvas cells. Outside the canvas is fine.
+    at: (f64, f64),
+    width: u64,
+    /// The tab's own text, which the pill is drawn of. The image the compositor carries
+    /// past the edge of the canvas is drawn of it too.
+    title: String,
+    /// Whether the window layer was asked to carry the tab already: the compositor draws it
+    /// from then on, wherever the pointer goes.
+    offered: bool,
+    /// Whether the tab may be torn off into an OS window opened for it.
+    ///
+    /// A tear-off takes the window itself when the tab is its group's last one, so the canvas
+    /// it came from would have nothing left to draw on it — and the OS window that shows it
+    /// would sit there empty. Two things leave something behind: a second tab in the group,
+    /// which becomes what the window shows, and a second window on the canvas, which keeps the
+    /// canvas drawn. A last tab on a canvas of one window may not be torn off. Dropping it on a
+    /// window that already exists is not a tear-off, and stays allowed.
+    may_tear_off: bool,
+}
+
+impl TabPill {
+    /// One cell of the pill, in the tab's own colours so it reads as the tab does.
+    fn cell(text: impl Into<String>, style: u64) -> GridLineCell {
+        GridLineCell { text: text.into(), highlight_id: Some(style), repeat: None }
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum MatchParenKind {
@@ -256,6 +294,27 @@ const MESSAGE_GRID_BASE: u64 = 1 << 43;
 /// Grid ids for the tab strip above a window: one strip per window, like its statusline.
 pub(crate) const TABLINE_GRID_BASE: u64 = 1 << 44;
 
+/// The grid a dragged tab is drawn in, under the pointer.
+///
+/// One pill at a time, so one id. It sits above every other strip because it is drawn over
+/// them: the windows of a canvas are drawn in grid-id order, and the pill's subject is the
+/// strip it was lifted from.
+pub(crate) const DRAG_PILL_GRID_ID: u64 = 1 << 45;
+
+/// Grid ids for the outline a tab drag draws around the pane it would land in.
+///
+/// Four edges per canvas, so two canvases cannot collide. It sits above every strip that is
+/// drawn, like the pill: it is feedback for a gesture, and covers the pane's own chrome.
+const TAB_DROP_GRID_BASE: u64 = 1 << 46;
+
+/// How many edges the outline around a pane has: one strip each.
+const TAB_DROP_EDGES: u64 = 4;
+
+/// The outline strip of `canvas` at `edge`, counted from the top and clockwise.
+fn tab_drop_grid(canvas: u64, edge: u64) -> u64 {
+    TAB_DROP_GRID_BASE + canvas * TAB_DROP_EDGES + edge
+}
+
 /// The statusline strip of the window with handle `window`.
 ///
 /// A window belongs to exactly one canvas, so its handle already tells the strips apart.
@@ -294,7 +353,13 @@ pub fn is_statusline_grid(grid: u64) -> bool {
 }
 
 /// Whether `grid` is one of the tab strips this client draws.
-pub fn is_tabline_grid(grid: u64) -> bool { grid >= TABLINE_GRID_BASE }
+pub fn is_tabline_grid(grid: u64) -> bool { (TABLINE_GRID_BASE..DRAG_PILL_GRID_ID).contains(&grid) }
+
+/// Whether `grid` is the pill a dragged tab is carried in.
+///
+/// It is drawn over whatever the pointer is over, so it is not part of the layout: nothing
+/// is ever clicked on it, and a drop has to see the strip the pill covers.
+pub fn is_drag_pill_grid(grid: u64) -> bool { grid == DRAG_PILL_GRID_ID }
 
 /// How many rows messages may take over the layout.
 ///
@@ -407,11 +472,19 @@ struct Canvas {
     size: Size,
 }
 
+/// The pane a drag over a canvas would land in, and the outline drawn around it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TabDropTarget {
+    canvas: u64,
+    /// The window of the pane, as the layout holds it.
+    window: u64,
+}
+
 /// A request from the window layer, which is where OS windows live.
 ///
 /// The editor owns the layout, but only the window layer knows how many OS windows show it
 /// and how big they are. These are the operations that need both.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EditorCommand {
     /// A canvas exists in some window, with this much grid space to tile.
     SetCanvasSize { canvas: u64, size: Size },
@@ -425,7 +498,19 @@ pub enum EditorCommand {
     /// is a buffer a group remembers, so nothing about the buffer changes and no window is
     /// made or moved. A group with one tab is not moved this way, because it would be left
     /// with nothing to show; dragging its statusline moves the whole window instead.
-    MoveTabToCanvas { window: u64, column: u64, canvas: u64 },
+    ///
+    /// `at` is where the tab was let go, in cells of `canvas`. A canvas can hold several
+    /// panes, so the point is what picks the one that takes the tab; without it the group
+    /// Neovim's cursor is in is the one.
+    MoveTabToCanvas { window: u64, column: u64, canvas: u64, at: Option<(f32, f32)> },
+    /// A tab a drag carries is over `canvas`, at `at` in cells.
+    ///
+    /// The pane it is over is the pane it would land in, and a drag over another OS window
+    /// gives no other sign of where it is: the pointer is the compositor's for the whole of
+    /// it. The pane is outlined until the drop or until the drag leaves.
+    ShowTabDrop { canvas: u64, at: (f32, f32) },
+    /// The drag that was over `canvas` left it, or was let go of: take the outline down.
+    HideTabDrop,
     /// Opens an OS window of its own for the tab picked at `column` of `window`'s strip.
     ///
     /// A canvas gains windows by taking them from another one, and a tab's buffer needs a
@@ -525,6 +610,8 @@ pub struct Editor {
     windows_closing: Vec<(u64, u64)>,
     /// A drag in progress on a separator, and the size it started from.
     gutter_drag: Option<GutterDragState>,
+    /// The pill a tab dragged off its strip is carried in.
+    tab_pill: Option<TabPill>,
     /// Style ids this client handed out, so the same colours reuse one id.
     chrome_styles: HashMap<StatuslineStyle, u64>,
     next_chrome_style: u64,
@@ -587,6 +674,8 @@ pub struct Editor {
     /// wrong order is invisible to the rect comparison. This is what the trace says
     /// changed, so a wrong order can be read out of the log against `nvim_list_wins()`.
     applied_order: HashMap<u64, Vec<u64>>,
+    /// The pane a drag over a canvas would land in, with the outline drawn around it.
+    tab_drop_target: Option<TabDropTarget>,
     /// The trees each canvas held in a tabpage this client has left, by tabpage handle.
     ///
     /// A tabpage is come back to with the same window handles, so the tree a canvas was
@@ -704,6 +793,7 @@ impl Editor {
             chrome_closing: Vec::new(),
             windows_closing: Vec::new(),
             gutter_drag: None,
+            tab_pill: None,
             chrome_styles: HashMap::new(),
             next_chrome_style: 0,
             statuslines: HashMap::new(),
@@ -723,6 +813,7 @@ impl Editor {
             tab_fill_style: StatuslineStyle::default(),
             applied_rects: None,
             applied_order: HashMap::new(),
+            tab_drop_target: None,
             saved_trees: HashMap::new(),
             saved_order: Vec::new(),
             showing_tabpage: FIRST_TABPAGE,
@@ -959,7 +1050,12 @@ impl Editor {
                 tracy_zone!("EditorResize");
                 self.resize_window(grid, width, height);
                 if grid == BASE_GRID_ID && self.ext_windows {
-                    self.canvas_mut(DEFAULT_CANVAS).size = Size::new(width, height);
+                    // Only a canvas the window layer is drawing: the base canvas is dropped
+                    // with its window once every window leaves it, and `canvas_mut` would
+                    // make the record again for a Neovim resize nothing shows.
+                    if let Some(canvas) = self.canvases.get_mut(&DEFAULT_CANVAS) {
+                        canvas.size = Size::new(width, height);
+                    }
                     self.apply_layout();
                 }
             }
@@ -1375,6 +1471,9 @@ impl Editor {
             RedrawEvent::GutterDrag(drag) => {
                 self.handle_gutter_drag(drag);
             }
+            RedrawEvent::TabDrag(drag) => {
+                self.handle_tab_drag(drag);
+            }
             RedrawEvent::NeovideIntroBannerAllowed(allowed) => {
                 self.intro_message_extender.set_sponsor_allowed(
                     allowed,
@@ -1698,20 +1797,136 @@ impl Editor {
 
     /// A canvas that exists, for a window the client has no place for.
     ///
-    /// The base canvas is the answer while it is there: it is where Neovim's own grid is
-    /// drawn, so it is the one window that is always meant to exist. If it was closed
-    /// anyway, the focused canvas is the next best thing and any canvas beats a canvas id
-    /// nothing is drawing: `canvas_mut` would make the record, and the window would be
-    /// laid out into an OS window that does not exist.
+    /// The focused canvas is the one to look at, and the lowest id is the same window while
+    /// nothing has the focus — a window arriving during a layout reset. Any canvas beats a
+    /// canvas id nothing is drawing: `canvas_mut` would make the record, and the window
+    /// would be laid out into an OS window that does not exist. Every canvas in the map has
+    /// one, because a canvas that empties is dropped with the window that showed it.
     fn some_canvas(&self) -> u64 {
-        if self.canvases.contains_key(&DEFAULT_CANVAS) {
-            return DEFAULT_CANVAS;
-        }
         self.canvases
             .keys()
             .copied()
             .min_by_key(|id| (u8::from(*id != self.focused_canvas), *id))
             .unwrap_or(DEFAULT_CANVAS)
+    }
+
+    /// The pane of `canvas` that holds `at`, in cells.
+    ///
+    /// A canvas tiles at least one pane, and every pane's rectangle is known: the point is
+    /// what tells a drop from another, where a group's own strip would be exact and a pane
+    /// boundary is not. A point outside every pane names none.
+    fn pane_at(&self, canvas: u64, at: (f32, f32)) -> Option<u64> {
+        let state = self.canvases.get(&canvas)?;
+        let area = self.layout_canvas(canvas);
+        let rects = state.layout.rects(area);
+        let x = at.0.floor().max(0.0) as u64;
+        let y = at.1.floor().max(0.0) as u64;
+        state
+            .layout
+            .leaves()
+            .into_iter()
+            .find(|leaf| {
+                rects.get(&leaf.grid).is_some_and(|rect| {
+                    rect.min.x <= x && x < rect.max.x && rect.min.y <= y && y < rect.max.y
+                })
+            })
+            .map(|leaf| leaf.window)
+    }
+
+    /// Outlines the pane of `canvas` that holds `at`, as the pane a carried tab would land
+    /// in.
+    fn show_tab_drop(&mut self, canvas: u64, at: (f32, f32)) {
+        let Some(window) = self.pane_at(canvas, at) else {
+            self.hide_tab_drop();
+            return;
+        };
+        let target = TabDropTarget { canvas, window };
+        if self.tab_drop_target == Some(target) {
+            return;
+        }
+        self.hide_tab_drop();
+        self.draw_tab_drop(target);
+        self.tab_drop_target = Some(target);
+        self.flush_draw_batch();
+    }
+
+    /// Takes the outline of a carried tab's target down.
+    fn hide_tab_drop(&mut self) {
+        let Some(target) = self.tab_drop_target.take() else {
+            return;
+        };
+        for edge in 0..TAB_DROP_EDGES {
+            self.close_chrome_strip(tab_drop_grid(target.canvas, edge));
+        }
+        self.flush_draw_batch();
+    }
+
+    /// Draws the outline of `target`: one strip along each side of the pane.
+    ///
+    /// The sides are drawn as four strips rather than one rectangle over the pane, because a
+    /// rectangle would cover the text it is meant to point at. A pane one cell wide or one
+    /// row tall has no inside to leave: it gets the sides it can hold.
+    fn draw_tab_drop(&mut self, target: TabDropTarget) {
+        let Some(state) = self.canvases.get(&target.canvas) else {
+            return;
+        };
+        let area = self.layout_canvas(target.canvas);
+        let rects = state.layout.rects(area);
+        let Some(&rect) = state
+            .layout
+            .leaves()
+            .iter()
+            .find(|leaf| leaf.window == target.window)
+            .and_then(|leaf| rects.get(&leaf.grid))
+        else {
+            return;
+        };
+        let style = self.style_id(self.tab_selected_style);
+        let width = rect.max.x.saturating_sub(rect.min.x);
+        let height = rect.max.y.saturating_sub(rect.min.y);
+        if width == 0 || height == 0 {
+            return;
+        }
+        let edges = [
+            // Top row, then the bottom one: the full width of the pane.
+            GridRect::from_origin_and_size((rect.min.x, rect.min.y).into(), (width, 1).into()),
+            GridRect::from_origin_and_size((rect.min.x, rect.max.y - 1).into(), (width, 1).into()),
+            // Then the sides, between the two rows already drawn.
+            GridRect::from_origin_and_size(
+                (rect.min.x, rect.min.y + 1).into(),
+                (1, height - 2).into(),
+            ),
+            GridRect::from_origin_and_size(
+                (rect.max.x - 1, rect.min.y + 1).into(),
+                (1, height - 2).into(),
+            ),
+        ];
+        for (edge, strip) in edges.into_iter().enumerate() {
+            let edge = edge as u64;
+            if strip.max.x <= strip.min.x || strip.max.y <= strip.min.y {
+                continue;
+            }
+            let grid = tab_drop_grid(target.canvas, edge);
+            self.set_chrome_position(target.canvas, grid, strip);
+            let strip_width = strip.max.x - strip.min.x;
+            let strip_height = strip.max.y - strip.min.y;
+            let cell = GridLineCell {
+                text: " ".to_string(),
+                highlight_id: Some(style),
+                repeat: Some(strip_width),
+            };
+            if let Some(chrome) = self.windows.get_mut(&grid) {
+                for row in 0..strip_height {
+                    chrome.draw_grid_line(
+                        &mut self.draw_command_batcher,
+                        row,
+                        0,
+                        vec![cell.clone()],
+                        &self.defined_styles,
+                    );
+                }
+            }
+        }
     }
 
     /// Canvas `id`, created if it did not exist yet.
@@ -1861,19 +2076,28 @@ impl Editor {
     /// A canvas is only a tiling area: with nothing tiled on it no OS window can show it,
     /// so the window layer is told to close the one that did. A canvas whose view is
     /// already gone, as in a merge, makes that a no-op.
+    ///
+    /// The base canvas goes the same way. It is where Neovim draws its own grid, and the
+    /// answer for a window the client has no place for, but an empty one is a window with
+    /// nothing to draw. Closing it leaves no canvas without a window to show it, and
+    /// `some_canvas` sends the next window that has no place to one that does have a window.
     fn drop_canvas(&mut self, canvas: u64) {
-        if canvas == DEFAULT_CANVAS {
-            // The base canvas is where Neovim draws its own grid, and the answer for any
-            // window the client has no place for. Closing it closes the one OS window that
-            // is always meant to be there, and the next window that falls back to it would
-            // be laid out into a canvas nothing is drawing. It stays, empty and blank.
-            trace!("the base canvas is empty, and stays");
-            return;
-        }
         trace!("dropping canvas {canvas}");
+        if self.tab_pill.as_ref().is_some_and(|pill| pill.canvas == canvas) {
+            // The pill was drawn there and the OS window goes with the canvas: nothing is
+            // left to carry it, and the drag ends with the window it started in.
+            self.tab_pill = None;
+        }
         self.canvases.remove(&canvas);
         if self.focused_canvas == canvas {
-            self.focused_canvas = DEFAULT_CANVAS;
+            // The base canvas when it is still there, and the lowest id otherwise: the dot
+            // the next window without a place is meant to land on.
+            self.focused_canvas = self
+                .canvases
+                .keys()
+                .copied()
+                .min_by_key(|id| (u8::from(*id != DEFAULT_CANVAS), *id))
+                .unwrap_or(DEFAULT_CANVAS);
         }
         self.canvas_titles.remove(&canvas);
         // Nothing is left to show a grid that was only here, and the id will come back: a
@@ -1888,6 +2112,10 @@ impl Editor {
         self.cmdline_drawn.remove(&canvas);
         // The strips of this canvas are drawn on it, and every one of them would stay on
         // screen otherwise: no window is left to repaint it.
+        if self.tab_drop_target.is_some_and(|target| target.canvas == canvas) {
+            // The outline is drawn on the canvas that is going: nothing would take it down.
+            self.tab_drop_target = None;
+        }
         let separators = self.separator_strips.remove(&canvas).unwrap_or_default();
         self.close_chrome_strip(cmdline_grid(canvas));
         self.close_chrome_strip(message_grid(canvas));
@@ -1926,17 +2154,19 @@ impl Editor {
                 };
                 self.move_to_canvas(grid, canvas);
             }
-            EditorCommand::MoveTabToCanvas { window, column, canvas } => {
+            EditorCommand::MoveTabToCanvas { window, column, canvas, at } => {
                 let Some(buffer) = self.tab_at_column(window, column) else {
                     return;
                 };
                 let list = self.tabs.get(&window).cloned().unwrap_or_default();
-                // The group that takes it is the one on that canvas the cursor was last in,
-                // which is exact where the pointer would have to be exact: one group per OS
-                // window. Two panes in one canvas cannot be told apart, and keep their tabs.
-                let Some(target) =
+                // The group that takes it is the one the tab was let go over. A canvas can
+                // hold several panes, and the pointer is what tells them apart; a drop that
+                // names no point is the group Neovim's cursor is in, which is where a group
+                // of one pane would be anyway.
+                let target = at.and_then(|at| self.pane_at(canvas, at)).or_else(|| {
                     self.canvases.get(&canvas).and_then(|canvas| canvas.layout.focus_target())
-                else {
+                });
+                let Some(target) = target else {
                     return;
                 };
                 if target == window {
@@ -1964,9 +2194,16 @@ impl Editor {
                     send_ui(ParallelCommand::SetWindowBuffer { window: target, buffer }, &handler);
                 }
             }
+            EditorCommand::ShowTabDrop { canvas, at } => self.show_tab_drop(canvas, at),
+            EditorCommand::HideTabDrop => self.hide_tab_drop(),
             EditorCommand::TearOffTab { window, column, canvas } => {
                 trace!("tear off window {window} column {column} canvas {canvas}");
                 let Some(buffer) = self.tab_at_column(window, column) else {
+                    // The drag named a column no tab of that strip answers for, which a press on
+                    // the empty part of the strip does. The OS window for it was opened before
+                    // this arrived, so it has to go back: nothing would ever be drawn into it.
+                    trace!("no tab at column {column} of window {window}: closing canvas {canvas}");
+                    self.drop_canvas(canvas);
                     return;
                 };
                 let Some(grid) = self.grid_of(window) else {
@@ -3210,6 +3447,183 @@ impl Editor {
                 self.gutter_drag = None;
             }
         }
+    }
+
+    /// Carries the tab a drag picked, drawn under the pointer.
+    ///
+    /// The strip and its tabs are the client's, so the feedback that one of them is being
+    /// carried is too: the pill is the tab's own title, drawn over whatever the pointer is
+    /// over, on the canvas the strip is on. A pointer that leaves that canvas pins the pill
+    /// to the edge it left by — the drop, not the pointer, is what decides where the tab
+    /// goes, so the pill is never the thing being aimed at.
+    fn handle_tab_drag(&mut self, drag: TabDrag) {
+        match drag {
+            TabDrag::Press { window, column, at } => {
+                self.end_tab_pill();
+                let canvas = self.canvas_id_of_window(window);
+                // The press names a column of the strip: which tab that is was settled when
+                // the strip was drawn, and it is the tab that was picked, not the one the
+                // pointer ends up over.
+                let picked = self
+                    .tab_runs
+                    .get(&window)
+                    .and_then(|runs| {
+                        runs.iter()
+                            .find(|run| run.start <= column && column < run.end)
+                            .map(|run| (run.start, run.buffer))
+                    })
+                    .and_then(|(start, buffer)| {
+                        let tabs = self.tab_windows.get(&window)?;
+                        let tab = tabs.tabs.iter().find(|tab| tab.buffer == buffer)?;
+                        Some((start, tab_text(tab)))
+                    });
+                let Some((start, title)) = picked else {
+                    return;
+                };
+
+                let last_of_group = self.tabs.get(&window).is_none_or(|list| list.len() <= 1);
+                let alone_on_canvas = self
+                    .canvases
+                    .get(&canvas)
+                    .is_some_and(|state| state.layout.leaves().len() <= 1);
+                let may_tear_off = !(last_of_group && alone_on_canvas);
+
+                let style = self.style_id(self.tab_selected_style);
+                let mut cells: Vec<GridLineCell> = vec![TabPill::cell(" ", style)];
+                cells.extend(
+                    title.chars().map(|character| TabPill::cell(character.to_string(), style)),
+                );
+                cells.push(TabPill::cell(" ", style));
+
+                let area = self.layout_canvas(canvas);
+                let width = (cells.len() as u64).min(area.width).max(1);
+                cells.truncate(width as usize);
+                trace!("tab pill for window {window} at {at:?}: {} cells", width);
+
+                self.tab_pill = Some(TabPill {
+                    canvas,
+                    // The padding cell is where the pointer holds it, so it does not jump
+                    // when the drag starts.
+                    grab: (column.saturating_sub(start) + 1).min(width - 1),
+                    at: (at.x as f64, at.y as f64),
+                    width,
+                    title,
+                    offered: false,
+                    may_tear_off,
+                });
+                let Some(rect) = self.tab_pill_rect() else {
+                    self.tab_pill = None;
+                    return;
+                };
+                self.set_chrome_position(canvas, DRAG_PILL_GRID_ID, rect);
+                if let Some(strip) = self.windows.get_mut(&DRAG_PILL_GRID_ID) {
+                    strip.draw_grid_line(
+                        &mut self.draw_command_batcher,
+                        0,
+                        0,
+                        cells,
+                        &self.defined_styles,
+                    );
+                }
+                // Nothing else is drawing while the button is held, so the batch has to be
+                // sent here: waiting for a redraw Neovim would send means the pill never
+                // leaves this process.
+                self.flush_draw_batch();
+            }
+            TabDrag::Move { at } => {
+                let Some(canvas) = self.tab_pill.as_ref().map(|pill| pill.canvas) else {
+                    return;
+                };
+                if let Some(pill) = self.tab_pill.as_mut() {
+                    pill.at = (at.x as f64, at.y as f64);
+                }
+                let Some(rect) = self.tab_pill_rect() else {
+                    return;
+                };
+                // The pill is drawn on this canvas and cannot leave it, so a pointer that
+                // does is handed to the compositor, which draws the tab wherever it goes.
+                if let Some(title) = self.take_tab_offer(canvas) {
+                    self.offer_tab_drag(canvas, title);
+                }
+                self.set_chrome_position(canvas, DRAG_PILL_GRID_ID, rect);
+                self.flush_draw_batch();
+            }
+            TabDrag::End => self.end_tab_pill(),
+        }
+    }
+
+    /// The title of the pill the compositor has yet to be asked to carry, when the pointer
+    /// carrying it left the canvas the pill is drawn on.
+    fn take_tab_offer(&mut self, canvas: u64) -> Option<String> {
+        if !self.tab_pill_left_canvas(canvas) {
+            return None;
+        }
+        let pill = self.tab_pill.as_mut()?;
+        if pill.offered {
+            return None;
+        }
+        pill.offered = true;
+        Some(pill.title.clone())
+    }
+
+    /// Whether the pointer carrying the pill is outside the canvas the pill is drawn on.
+    fn tab_pill_left_canvas(&self, canvas: u64) -> bool {
+        let Some(pill) = self.tab_pill.as_ref() else {
+            return false;
+        };
+        let area = self.layout_canvas(canvas);
+        pill.at.0 < 0.
+            || pill.at.1 < 0.
+            || pill.at.0 >= area.width as f64
+            || pill.at.1 >= area.height as f64
+    }
+
+    /// Has the window layer carry the tab the pill holds, from here on.
+    ///
+    /// The pill is a grid on the canvas the strip is on, so past its edge there is nothing to
+    /// draw it on. The image the compositor carries is drawn there instead: the tab's own
+    /// title, in the colours the strip draws the selected tab in.
+    fn offer_tab_drag(&self, canvas: u64, title: String) {
+        let style = self.tab_selected_style;
+        let payload = EventPayload::for_canvas(
+            UserEvent::StartTabDrag {
+                title,
+                foreground: style.fg,
+                background: style.bg,
+                may_tear_off: self.tab_pill.as_ref().is_some_and(|pill| pill.may_tear_off),
+            },
+            canvas,
+        );
+        let _ = self.event_loop_proxy.send_event(payload);
+    }
+
+    /// Where the pill is drawn: under the pointer, held by the cell it was picked at.
+    ///
+    /// Clamped to the canvas, which is what pins it to the edge when the pointer leaves.
+    fn tab_pill_rect(&self) -> Option<GridRect<u64>> {
+        let pill = self.tab_pill.as_ref()?;
+        let area = self.layout_canvas(pill.canvas);
+        if area.width == 0 || area.height == 0 {
+            return None;
+        }
+        let width = pill.width.min(area.width).max(1);
+        let x = (pill.at.0 - pill.grab as f64).round().clamp(0.0, (area.width - width) as f64);
+        let y = (pill.at.1 - 0.5).round().clamp(0.0, area.height.saturating_sub(1) as f64);
+        Some(GridRect::from_origin_and_size(((x as u64), (y as u64)).into(), (width, 1).into()))
+    }
+
+    /// Takes the pill away, if one is being carried.
+    ///
+    /// The cells are painted blank and the window is closed one batch later, like every
+    /// other strip this client retires: closing alone leaves the pixels, because nothing
+    /// below the strip repaints them.
+    fn end_tab_pill(&mut self) {
+        if self.tab_pill.take().is_none() {
+            return;
+        }
+        self.close_chrome_strip(DRAG_PILL_GRID_ID);
+        // The pill was retired outside a redraw, so this batch is the one that clears it.
+        self.flush_draw_batch();
     }
 
     /// Fills the cells kept between side-by-side panes with the vertical separator.

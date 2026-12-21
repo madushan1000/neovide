@@ -163,6 +163,23 @@ pub enum UserEvent {
     CanvasEmptied {
         canvas: u64,
     },
+    /// A tab dragged off its strip left the canvas the strip is on, so the compositor is
+    /// asked to carry it from here on: the pill is drawn on this canvas, and the pointer is
+    /// not on it any more.
+    ///
+    /// `title` is the tab's own, and the colours are the ones the strip draws it in, which
+    /// is what the image the compositor carries is drawn of.
+    StartTabDrag {
+        title: String,
+        foreground: Option<u32>,
+        background: Option<u32>,
+        /// Whether the tab may be torn off into an OS window opened for it.
+        ///
+        /// False for a group's last tab on a canvas of one window: the tear-off would take the
+        /// window itself and leave the canvas it came from with nothing to draw. The drag is
+        /// still carried, and a window that already exists may still take the tab.
+        may_tear_off: bool,
+    },
     #[cfg(target_os = "macos")]
     CreateWindow,
     #[cfg(target_os = "macos")]

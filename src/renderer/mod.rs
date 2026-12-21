@@ -31,8 +31,11 @@ use progress_bar::ProgressBarSettings;
 pub use rendered_window::RenderedWindow;
 pub use rendered_window::WindowDrawCommand;
 pub use rendered_window::WindowDrawDetails;
+use skia_safe::AlphaType;
 use skia_safe::Canvas;
 use skia_safe::Color4f;
+use skia_safe::ColorType;
+use skia_safe::ImageInfo;
 use skia_safe::Paint;
 use skia_safe::gpu::FlushError;
 #[cfg(feature = "profiling")]
@@ -49,6 +52,8 @@ use skia_safe::graphics::resource_cache_single_allocation_byte_limit;
 use skia_safe::graphics::resource_cache_total_bytes_limit;
 #[cfg(feature = "profiling")]
 use skia_safe::graphics::resource_cache_total_bytes_used;
+use skia_safe::image::CachingHint;
+use skia_safe::surfaces;
 pub use vsync::VSync;
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
@@ -56,16 +61,19 @@ use winit::event_loop::EventLoopProxy;
 use winit::window::Window;
 use winit::window::WindowAttributes;
 
+use self::fonts::font_options::CoarseStyle;
 use self::fonts::font_options::FontOptions;
 use crate::WindowSettings;
 use crate::bridge::EditorMode;
 use crate::bridge::StartupMessage;
+use crate::bridge::unpack_color;
 use crate::cmd_line::CmdLineSettings;
 use crate::editor::Cursor;
 #[cfg(target_os = "macos")]
 use crate::editor::ScrollbarSnapshot;
 use crate::editor::Style;
 use crate::editor::WindowType;
+use crate::editor::Word;
 #[cfg(feature = "gpu_profiling")]
 use crate::profiling::GpuCtx;
 use crate::profiling::tracy_create_gpu_context;
@@ -84,6 +92,7 @@ use crate::units::GridScale;
 use crate::units::GridSize;
 use crate::units::PixelPos;
 use crate::units::PixelRect;
+use crate::units::PixelSize;
 use crate::units::to_skia_rect;
 use crate::window::EventPayload;
 use crate::window::ShouldRender;
@@ -277,6 +286,58 @@ impl Renderer {
     }
 
     pub fn font_names(&self) -> Vec<String> { self.grid_renderer.font_names() }
+
+    /// Draws the title of a dragged tab into an image, for the compositor to carry under the
+    /// pointer.
+    ///
+    /// The image reads as the pill drawn on the strip: the tab's own title, in the colours
+    /// the strip draws it in, with a cell of padding on either side so it does not look cut
+    /// off. The pixels are straight RGBA in the size they were drawn at, which is what a
+    /// window takes an icon as.
+    pub fn tab_drag_icon(
+        &mut self,
+        title: &str,
+        foreground: Option<u32>,
+        background: Option<u32>,
+    ) -> Option<(PixelSize<u32>, Vec<u8>)> {
+        let cell = self.grid_renderer.shaper.font_base_dimensions();
+        let columns = title.chars().count().max(1) as f32;
+        let width = ((columns + 2.) * cell.width).ceil().max(1.) as i32;
+        let height = cell.height.ceil().max(1.) as i32;
+
+        let colors = &self.grid_renderer.default_style.colors;
+        let background =
+            background.map(|packed| unpack_color(packed as u64)).or(colors.background)?.to_color();
+        let foreground =
+            foreground.map(|packed| unpack_color(packed as u64)).or(colors.foreground)?.to_color();
+
+        let mut surface = surfaces::raster_n32_premul((width, height))?;
+        let canvas = surface.canvas();
+        // The image is opaque, so premultiplied and straight alpha are the same thing and
+        // the pixels go to the window as they are.
+        canvas.clear(background);
+
+        let mut paint = Paint::default();
+        paint.set_anti_alias(true);
+        paint.set_color(foreground);
+
+        let clusters: Vec<u8> = title.chars().map(|character| character.len_utf8() as u8).collect();
+        let word = Word::new(title, &clusters);
+        let baseline = self.grid_renderer.shaper.baseline_offset();
+        for blob in self.grid_renderer.shaper.shape(word, CoarseStyle::default()) {
+            canvas.draw_text_blob(blob, (cell.width, baseline), &paint);
+        }
+
+        let image = surface.image_snapshot();
+        let info = ImageInfo::new((width, height), ColorType::RGBA8888, AlphaType::Premul, None);
+        let mut pixels = vec![0; (width * height * 4) as usize];
+        if !image.read_pixels(&info, &mut pixels, (width * 4) as usize, (0, 0), CachingHint::Allow)
+        {
+            return None;
+        }
+
+        Some((PixelSize::new(width as u32, height as u32), pixels))
+    }
 
     pub fn set_message_selection(&mut self, selection: Option<MessageSelection>) {
         self.message_selection = selection;
