@@ -9,8 +9,6 @@ use std::mem::take;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
-use std::time::Instant;
 
 use anyhow::Context;
 use approx::AbsDiffEq;
@@ -105,6 +103,7 @@ use crate::units::GridSize;
 use crate::units::PixelPos;
 use crate::units::PixelRect;
 use crate::units::PixelSize;
+use crate::window::CanvasUse;
 use crate::window::ShouldRender;
 use crate::window::ThemeSettings;
 use crate::window::create_window;
@@ -117,18 +116,6 @@ use crate::window::determine_window_size;
 mod platform;
 
 const GRID_TOLERANCE: f32 = 1e-3;
-
-/// How long a window let go of outside its OS window waits to hear which window it landed
-/// on. The compositor hands the pointer to the window underneath as part of the release, so
-/// this only expires when the drop went nowhere, and a later arrival must not move it.
-const DROP_TIMEOUT: Duration = Duration::from_millis(500);
-
-/// How long a tab let go of outside its OS window waits to hear which window took it.
-///
-/// Shorter than [`DROP_TIMEOUT`] because the other answer is a gesture of its own: with no
-/// window under the pointer the tab is torn off, and a tear-off that arrives late feels
-/// stuck rather than deliberate.
-const TAB_DROP_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// How far a window this client opens for itself is offset from the one it came from.
 ///
@@ -329,25 +316,6 @@ struct Session {
     font_changed_last_frame: bool,
 }
 
-/// A tab let go of outside its OS window.
-#[derive(Clone, Copy, Debug)]
-struct PendingTabDrop {
-    /// The window whose strip the tab came from.
-    window: u64,
-    /// The buffer the tab shows.
-    buffer: u64,
-    /// The view the press started in: the pointer coming back to it means the drop went
-    /// nowhere, since a window it could be dropped on would be another one.
-    view: WindowId,
-    /// When to stop waiting for a window to take it and tear it off instead.
-    deadline: Instant,
-    /// Whether the tab may be torn off into a window that would have to be opened for it.
-    ///
-    /// Only the tear-off reads this: a window that already exists takes the tab either way, and
-    /// what is left behind closes.
-    may_tear_off: bool,
-}
-
 /// A tab a drag carries, as the compositor says where it is.
 ///
 /// The pointer is the compositor's for the whole of a drag, so the drag is the only report of
@@ -417,16 +385,16 @@ pub struct WinitWindowWrapper {
     /// so moving between windows of one session is not a focus transition and must not
     /// reach `nvim_ui_set_focus`.
     focused_views: FxHashSet<WindowId>,
-    /// A window let go of outside its OS window, and when the question expires, waiting
-    /// for the pointer to say which window it landed on.
-    pending_drop: Option<(u64, Instant)>,
-    /// A tab let go of outside its OS window, waiting for the same answer.
-    ///
-    /// Unlike a window, a tab with no answer is not forgotten: it has somewhere to go, so the
-    /// deadline tears it off into an OS window of its own.
-    pending_tab_drop: Option<PendingTabDrop>,
     /// Where the tab a drag carries was last over a window of this session.
     tab_drag_over: Option<TabDragOver>,
+    /// Where this client put the OS window of each canvas, by canvas.
+    ///
+    /// A canvas outlives its OS window: a tabpage switch can leave one with nothing of the
+    /// tabpage's to draw, and the tabpage that needs it again comes back to the place its
+    /// window was left in rather than somewhere the compositor picked. The place is what the
+    /// client asked for when it opened the window, because a Wayland client cannot read one
+    /// back: `outer_position` is not supported there.
+    canvas_positions: FxHashMap<u64, dpi::LogicalPosition<f64>>,
 
     settings: Arc<Settings>,
     clipboard: ClipboardHandle,
@@ -462,9 +430,8 @@ impl WinitWindowWrapper {
             keyboard_manager: KeyboardManager::new(settings.clone()),
             ui_state: UIState::Initing,
             focused_views: Default::default(),
-            pending_drop: None,
-            pending_tab_drop: None,
             tab_drag_over: None,
+            canvas_positions: Default::default(),
             settings: settings.clone(),
             clipboard: clipboard_handle,
             startup_error,
@@ -1070,11 +1037,8 @@ impl WinitWindowWrapper {
         // A drag that left the window it started in is released over another one, and the
         // platform will not say which: it keeps the pointer grabbed until the release, so
         // the window underneath only hears about the pointer afterwards.
-        if self.handle_dropped_window(window_id, &event)
-            || self.handle_dropped_tab(window_id, &event)
+        if self.handle_dropped_tab(window_id, &event)
             || self.handle_dropped_tab_end(window_id, &event)
-            || self.finish_pending_drop(window_id, &event)
-            || self.finish_pending_tab_drop(window_id, &event)
         {
             return true;
         }
@@ -1083,6 +1047,18 @@ impl WinitWindowWrapper {
         let Some(overlay_event) = self.preprocess_window_input(window_id, &event) else {
             return false;
         };
+
+        // A statusline press that leaves its OS window is moving that window to another one,
+        // and the pointer events it is getting cannot say where it is: the press holds an
+        // implicit grab. The drag is handed to the compositor here, which is the only thing
+        // that knows which window the pointer is over.
+        let dragged_out = self
+            .views
+            .get(&window_id)
+            .and_then(|view| view.window.mouse_manager.borrow_mut().take_statusline_drag_out());
+        if let Some(window) = dragged_out {
+            self.send_to_editor(EditorCommand::RequestPaneDrag { window });
+        }
 
         // Message selection via mouse drag is a *client* overlay rendered by Neovide, not a
         // Neovim draw command. It can change on mouse move/release without new draw commands,
@@ -1155,6 +1131,17 @@ impl WinitWindowWrapper {
                 WindowEvent::Focused(focus) => {
                     tracy_zone!("Focused");
                     pending_focus_event = Some(focus);
+                }
+                WindowEvent::Occluded(occluded) if !occluded => {
+                    tracy_zone!("Occluded");
+                    // The compositor says this window can draw again. Whatever frame it asked
+                    // for while it could not was dropped, and a dropped frame is what leaves
+                    // the draw commands behind it buffered, so ask for one now instead of
+                    // waiting for the stall timer to notice (`STALLED_RENDER`).
+                    route.window.winit_window.request_redraw();
+                }
+                WindowEvent::Occluded(_) => {
+                    tracy_zone!("Occluded");
                 }
                 WindowEvent::Moved(_) => {
                     tracy_zone!("Moved");
@@ -1328,6 +1315,9 @@ impl WinitWindowWrapper {
             UserEvent::StartTabDrag { title, foreground, background, buffer, may_tear_off } => {
                 self.start_tab_drag(target, title, foreground, background, buffer, may_tear_off);
             }
+            UserEvent::StartPaneDrag { window, title, foreground, background } => {
+                self.start_pane_drag(target, window, title, foreground, background);
+            }
             _ => {}
         }
     }
@@ -1376,19 +1366,82 @@ impl WinitWindowWrapper {
                 dpi::PhysicalPosition::new(-((size.width / 2) as i32), -((size.height / 2) as i32));
             Some(DragIcon { icon, offset, scale_factor })
         });
-        // Nothing another client accepts is offered: the drag is there for the image it
-        // carries, and it ends with the release whichever window it is over.
+        if !self.start_pill_drag(&winit_window, title, icon) {
+            return;
+        }
+        // The compositor holds the pointer from here on, so the press the tab was picked with
+        // is the last pointer event this window sees: the press is kept until the drag ends,
+        // and that end is what drops the tab.
+        if let Some(view) = self.views.get(&window_id) {
+            view.window.mouse_manager.borrow_mut().carry_tab_with_compositor();
+        }
+    }
+
+    /// Hands the window a statusline press is dragging to the compositor, as a tab is handed.
+    ///
+    /// A pane cannot be moved out of its OS window by the pointer events the press gets: the
+    /// press holds an implicit grab, so every one of them is reported against the window it
+    /// started in. The compositor's own drag is not grabbed that way — it names the window the
+    /// pointer is over, and it names the one the drop happened over — so the gesture is handed
+    /// over here, the moment the press leaves the window it belongs to.
+    fn start_pane_drag(
+        &mut self,
+        target: EventTarget,
+        window: u64,
+        title: String,
+        foreground: Option<Color4f>,
+        background: Option<Color4f>,
+    ) {
+        let EventTarget::Canvas(canvas) = target else {
+            return;
+        };
+        let Some(window_id) = self.window_for_canvas(canvas) else {
+            return;
+        };
+        let Some(view) = self.views.get(&window_id) else {
+            return;
+        };
+        let winit_window = view.window.winit_window.clone();
+        let icon = {
+            let mut renderer = view.window.renderer.borrow_mut();
+            let scale_factor = renderer.os_scale_factor;
+            renderer.tab_drag_icon(&title, foreground, background).and_then(|(size, rgba)| {
+                let icon = Icon::from_rgba(rgba, size.width, size.height).ok()?;
+                // The pointer holds the pill by its middle, as it holds a tab's.
+                let offset = dpi::PhysicalPosition::new(
+                    -((size.width / 2) as i32),
+                    -((size.height / 2) as i32),
+                );
+                Some(DragIcon { icon, offset, scale_factor })
+            })
+        };
+        if !self.start_pill_drag(&winit_window, title, icon) {
+            return;
+        }
+        if let Some(view) = self.views.get(&window_id) {
+            view.window.mouse_manager.borrow_mut().carry_pane_with_compositor(window);
+        }
+    }
+
+    /// Hands a pill under the pointer to the compositor, which carries it from then on.
+    ///
+    /// Nothing another client accepts is offered: the drag exists for the image it carries,
+    /// and it ends with the release whichever window it is over. @return whether it started
+    fn start_pill_drag(
+        &self,
+        winit_window: &winit::window::Window,
+        title: String,
+        icon: Option<DragIcon>,
+    ) -> bool {
         match winit_window.start_drag(&["application/x-neovide-tab"], icon) {
             Ok(()) => {
-                trace!("carrying the tab {title:?} with the compositor's drag");
-                // The compositor holds the pointer from here on, so the press the tab was
-                // picked with is the last pointer event this window sees: the press is kept
-                // until the drag ends, and that end is what drops the tab.
-                if let Some(view) = self.views.get(&window_id) {
-                    view.window.mouse_manager.borrow_mut().carry_tab_with_compositor();
-                }
+                trace!("carrying the pill {title:?} with the compositor's drag");
+                true
             }
-            Err(error) => trace!("no drag for the tab {title:?}: {error:?}"),
+            Err(error) => {
+                trace!("no drag for the pill {title:?}: {error:?}");
+                false
+            }
         }
     }
 
@@ -1518,6 +1571,9 @@ impl WinitWindowWrapper {
         position: Option<dpi::LogicalPosition<f64>>,
     ) -> Option<WindowId> {
         tracy_zone!("try_create_window");
+        if let Some(position) = position {
+            self.canvas_positions.insert(canvas, position);
+        }
 
         let persisted_window_settings = load_last_window_settings().ok();
         let desired_window_size =
@@ -1834,9 +1890,11 @@ impl WinitWindowWrapper {
     }
 
     /// The lowest canvas no window shows. Canvas 0 is the first window's.
-    fn free_canvas(&self) -> u64 {
-        let used: Vec<u64> = self.views.values().map(|view| view.canvas).collect();
-        (1..).find(|canvas| !used.contains(canvas)).unwrap_or(1)
+    fn request_canvas(&self, use_for: CanvasUse) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        session.commands.send(EditorCommand::RequestCanvas(use_for));
     }
 
     /// Whether `window_id` shows the canvas Neovim's base grid is drawn on.
@@ -1858,6 +1916,16 @@ impl WinitWindowWrapper {
         if canvas == DEFAULT_CANVAS {
             return;
         }
+        self.send_canvas_size(canvas, window_id);
+    }
+
+    /// Reports how much grid space `canvas` has in `window_id`.
+    ///
+    /// The base canvas is left out by [`Self::report_canvas_size`] because Neovim sizes that
+    /// one itself. A base canvas whose OS window was closed and opened again is the exception:
+    /// nothing else says it is back, and the windows waiting to be drawn on it would wait for
+    /// a canvas the editor never hears about.
+    fn send_canvas_size(&self, canvas: u64, window_id: WindowId) {
         let Some(session) = self.session.as_ref() else {
             return;
         };
@@ -1878,41 +1946,91 @@ impl WinitWindowWrapper {
         });
     }
 
-    /// Moves the window the cursor is in into a new OS window of the same session.
+    /// Opens an OS window again for a canvas whose own was closed, where that one was.
     ///
-    /// The editor owns the layout, so it is told which canvas appeared and that the window
-    /// moved; Neovim is then asked to redraw, because the new window's renderer holds none
-    /// of the content that was drawn into the old one.
-    pub fn popout_window(
+    /// The canvas keeps its windows while it has nothing to draw them in, so this gives it the
+    /// place back rather than the contents: the size report is what tells the editor that the
+    /// canvas has a window again, and the windows that were waiting for one are laid out on it.
+    pub fn reopen_canvas_view(
         &mut self,
         event_loop: &ActiveEventLoop,
         proxy: &EventLoopProxy<EventPayload>,
-        window: Option<u64>,
+        canvas: u64,
+    ) {
+        if self.views.values().any(|view| view.canvas == canvas) {
+            return;
+        }
+        let Some(session_id) = self.session.as_ref().map(|session| session.session_id) else {
+            return;
+        };
+        let position = match self.canvas_positions.get(&canvas).copied() {
+            Some(position) => Some(position),
+            None => self.cascade_position(None),
+        };
+        let Some(window_id) = self.create_view(event_loop, proxy, session_id, canvas, position)
+        else {
+            log::warn!("canvas {canvas} asked for its OS window back and got none");
+            return;
+        };
+        self.send_canvas_size(canvas, window_id);
+        if let Some(session) = self.session.as_ref() {
+            redraw_everything(&session.neovim_handler);
+        }
+        // As with a popout and a tear-off, the session already passed its first frame: nothing
+        // has been drawn into this window yet, so it is shown and asked to draw itself.
+        if let Some(view) = self.views.get(&window_id) {
+            view.window.winit_window.set_visible(true);
+            view.window.winit_window.request_redraw();
+        }
+    }
+
+    /// Asks for an OS window of its own for the window the cursor is in, or for `window`.
+    ///
+    /// The canvas is the editor's to name, and the window is opened when it answers: see
+    /// [`Self::grant_canvas`].
+    pub fn popout_window(&mut self, window: Option<u64>) {
+        self.request_canvas(CanvasUse::Popout { window });
+    }
+
+    /// Opens an OS window on a canvas the editor granted, and tells the editor what it is for.
+    ///
+    /// A canvas id is the editor's to give: a canvas keeps its memory after its OS window is
+    /// closed, so the window layer asking for one by name is what keeps a new canvas from
+    /// being handed an id another one is still remembered under.
+    pub fn grant_canvas(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        proxy: &EventLoopProxy<EventPayload>,
+        canvas: u64,
+        use_for: CanvasUse,
     ) {
         let Some(session_id) = self.session.as_ref().map(|session| session.session_id) else {
             return;
         };
-        let canvas = self.free_canvas();
         let position = self.cascade_position(None);
         let Some(window_id) = self.create_view(event_loop, proxy, session_id, canvas, position)
         else {
+            log::warn!("canvas {canvas} was granted and no OS window was made for it");
             return;
         };
         self.report_canvas_size(canvas, window_id);
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        match window {
-            Some(window) => {
+        match use_for {
+            CanvasUse::TearOff { window, buffer } => {
+                session.commands.send(EditorCommand::TearOffTab { window, buffer, canvas });
+            }
+            CanvasUse::Popout { window: Some(window) } => {
                 session.commands.send(EditorCommand::MoveWindowToCanvas { window, canvas });
             }
-            None => {
+            CanvasUse::Popout { window: None } => {
                 session.commands.send(EditorCommand::MoveCurrentWindowToCanvas(canvas));
             }
         }
+        // The session passed `UIState::FirstFrame` with its first window, so the draw path does
+        // not show this one: nothing has been drawn into it, and Neovim holds none of its cells.
         redraw_everything(&session.neovim_handler);
-        // The session already passed `UIState::FirstFrame` with its first window, so the
-        // draw path will not show this one: nothing has been drawn into it yet.
         if let Some(view) = self.views.get(&window_id) {
             view.window.winit_window.set_visible(true);
             view.window.winit_window.request_redraw();
@@ -1927,38 +2045,15 @@ impl WinitWindowWrapper {
     ///
     /// `source` is the view the drag started in. It is where the compositor puts the new
     /// window if nothing else does, and it is the one window the tab did not land on.
-    pub fn tear_off_tab(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        proxy: &EventLoopProxy<EventPayload>,
-        source: WindowId,
-        window: u64,
-        buffer: u64,
-    ) {
-        let Some(session_id) = self.session.as_ref().map(|session| session.session_id) else {
-            return;
-        };
-        let canvas = self.free_canvas();
-        let position = self.cascade_position(Some(source));
-        let Some(window_id) = self.create_view(event_loop, proxy, session_id, canvas, position)
-        else {
-            return;
-        };
-        self.report_canvas_size(canvas, window_id);
-        let Some(session) = self.session.as_ref() else {
-            return;
-        };
-        session.commands.send(EditorCommand::TearOffTab { window, buffer, canvas });
-        redraw_everything(&session.neovim_handler);
-        // As with a popout, the session already passed `UIState::FirstFrame`: nothing has
-        // been drawn into this window yet, so it has to be shown and asked to draw.
-        if let Some(view) = self.views.get(&window_id) {
-            view.window.winit_window.set_visible(true);
-            view.window.winit_window.request_redraw();
-        }
+    pub fn tear_off_tab(&mut self, window: u64, buffer: u64) {
+        self.request_canvas(CanvasUse::TearOff { window, buffer });
     }
 
-    /// Hands a tab dragged out of its window to the window layer, which opens one for it.
+    /// Reports a tab dragged out of its window as let go of, over `window_id`.
+    ///
+    /// The release reached that window, so it is the one the tab was let go over: which
+    /// window that is only has to be worked out for a drag the compositor carried, where the
+    /// release reaches no window at all.
     /// @return whether this release was the end of such a drag
     fn handle_dropped_tab(&mut self, window_id: WindowId, event: &WindowEvent) -> bool {
         let WindowEvent::MouseInput {
@@ -1969,19 +2064,22 @@ impl WinitWindowWrapper {
         else {
             return false;
         };
-        self.begin_tab_drop(window_id)
+        self.begin_tab_drop(window_id, Some(window_id))
     }
 
     /// Has the window a drag left report the tab it carried as let go of.
     ///
     /// The release does not reach a window the drag left, so it hears about the end of it
-    /// from the platform: a drag the compositor carried ends where the compositor says.
+    /// from the platform, together with the window the drop happened over — the target said
+    /// so when the drop was performed. That is the whole answer, so the tab is placed here
+    /// rather than waiting to be claimed.
     /// @return whether this event ended such a drag
     fn handle_dropped_tab_end(&mut self, window_id: WindowId, event: &WindowEvent) -> bool {
-        let WindowEvent::OutgoingDragEnded = event else {
+        let WindowEvent::OutgoingDragEnded { over } = event else {
             return false;
         };
-        self.begin_tab_drop(window_id)
+        // Whichever the press picked: a tab, or the window the statusline belongs to.
+        self.begin_pane_drop(window_id, *over) || self.begin_tab_drop(window_id, *over)
     }
 
     /// A tab a drag carries is over `window_id`, at `position` inside it.
@@ -2025,9 +2123,18 @@ impl WinitWindowWrapper {
         }
     }
 
-    /// Puts the tab a drag carried aside, for the window the pointer turns up in next.
+    /// Places the tab a drag carried where it was let go of.
+    ///
+    /// `over` is the window the drop happened on, from the platform: with it the tab is
+    /// placed here, at the last position the drag reported inside that window. A drop over no
+    /// window of this one is a tear-off, and that is the gesture's other answer rather than a
+    /// failure, so it happens now too.
+    ///
+    /// A drop over the window the press started in moves nothing: a strip is not something a
+    /// tab is dropped onto, and the window that made the drop hear about it is the only answer
+    /// the platform gives for a drag that never left.
     /// @return whether this ended a drag of a tab
-    fn begin_tab_drop(&mut self, window_id: WindowId) -> bool {
+    fn begin_tab_drop(&mut self, window_id: WindowId, over: Option<WindowId>) -> bool {
         let dropped = self
             .views
             .get(&window_id)
@@ -2040,177 +2147,101 @@ impl WinitWindowWrapper {
         if let Some(session) = self.session.as_ref() {
             session.neovim_handler.send_redraw_event(RedrawEvent::TabDrag(TabDrag::End));
         }
-        // Which OS window the tab lands on is not known yet: the pointer is still the release
-        // view's until the compositor hands it back, so the tab waits to be taken, and the
-        // deadline tears it off when nothing takes it.
-        self.pending_tab_drop = Some(PendingTabDrop {
-            window: dropped.window,
-            buffer: dropped.buffer,
-            view: window_id,
-            deadline: Instant::now() + TAB_DROP_TIMEOUT,
-            may_tear_off: dropped.may_tear_off,
-        });
-        true
-    }
-
-    /// Moves a tab that was let go over another OS window into the pane it was let go over.
-    ///
-    /// The compositor hands the pointer to the window underneath once the button is up, so
-    /// the window the tab is over is the one that reports the pointer next, and the position
-    /// it reports is where the tab was let go. The drag said where it was too, and that is
-    /// the better answer: it is the last position the compositor had while the tab was still
-    /// carried. A press anywhere means the gesture is over and the tab stays where it was.
-    /// @return whether this event finished a tab drop
-    fn finish_pending_tab_drop(&mut self, window_id: WindowId, event: &WindowEvent) -> bool {
-        let Some(drop) = self.pending_tab_drop else {
-            return false;
-        };
-        if Instant::now() > drop.deadline {
-            // Left to the deadline, which tears the tab off.
-            return false;
-        }
-        let position = match event {
-            WindowEvent::MouseInput { state: ElementState::Pressed, .. } => {
-                self.pending_tab_drop = None;
+        match over {
+            // Let go of over a window of this session: that is the window it lands on, and it
+            // is where the drag was last reported inside it.
+            Some(over) => {
+                // Where inside that window the drag was last reported, read before the state
+                // the report set is cleared.
+                let at = self
+                    .tab_drag_over
+                    .filter(|over_at| over_at.window == over)
+                    .map(|at| at.position);
                 self.tab_drag_over = None;
                 self.send_to_editor(EditorCommand::HideTabDrop);
-                return false;
+                if over == window_id {
+                    // Back over the window the press was in, which moves nothing: the strip
+                    // it came from is not a place a tab is dropped onto.
+                    trace!("tab {} let go of over its own window", dropped.buffer);
+                    return true;
+                }
+                self.move_tab_to_view(over, dropped.window, dropped.buffer, at);
+                true
             }
-            WindowEvent::CursorMoved { position, .. } => *position,
-            // The pointer arriving carries no position of its own, and the next event
-            // reports one: the drop is not lost by waiting for it.
-            WindowEvent::CursorEntered { .. } => return false,
-            _ => return false,
-        };
-        self.pending_tab_drop = None;
-        // The pointer coming back to where the press started means it was let go over the
-        // window the tab came from, which moves nothing.
-        if drop.view == window_id {
-            self.tab_drag_over = None;
-            self.send_to_editor(EditorCommand::HideTabDrop);
-            return true;
+            // Let go of over nothing at all: the gesture is a tear-off, which is what an OS
+            // window is opened for.
+            None => {
+                self.tab_drag_over = None;
+                self.send_to_editor(EditorCommand::HideTabDrop);
+                if !dropped.may_tear_off {
+                    // A tear-off would take the window itself, and the canvas it came from
+                    // has nothing else to draw: the tab goes back on its strip.
+                    trace!(
+                        "the tab of window {} stays: nothing would be left on its canvas",
+                        dropped.window
+                    );
+                    return true;
+                }
+                self.tear_off_tab(dropped.window, dropped.buffer);
+                true
+            }
         }
-        let Some(view) = self.views.get(&window_id) else {
-            return false;
+    }
+
+    /// Moves a tab into the pane of `over` it was let go of over, at `at` inside it.
+    ///
+    /// `at` is the last position the drag stream reported inside that window, which is where
+    /// the pointer was when the drop happened: no window has to be asked for it.
+    fn move_tab_to_view(
+        &mut self,
+        over: WindowId,
+        window: u64,
+        buffer: u64,
+        at: Option<PhysicalPosition<f64>>,
+    ) {
+        let Some(view) = self.views.get(&over) else {
+            return;
         };
         let canvas = view.canvas;
         let scale = view.window.renderer.borrow().grid_renderer.grid_scale;
-        let position = match self.tab_drag_over {
-            Some(over) if over.window == window_id => over.position,
-            _ => position,
-        };
-        let at = (position.x as f32 / scale.width(), position.y as f32 / scale.height());
-        self.tab_drag_over = None;
-        trace!("tab {} of window {} taken by canvas {canvas} at {at:?}", drop.buffer, drop.window);
-        self.send_to_editor(EditorCommand::MoveTabToCanvas {
-            window: drop.window,
-            buffer: drop.buffer,
-            canvas,
-            at: Some(at),
-        });
-        self.send_to_editor(EditorCommand::HideTabDrop);
+        let at = at.map(|at| (at.x as f32 / scale.width(), at.y as f32 / scale.height()));
+        trace!("tab {buffer} of window {window} let go of on canvas {canvas} at {at:?}");
+        self.send_to_editor(EditorCommand::MoveTabToCanvas { window, buffer, canvas, at });
         if let Some(session) = self.session.as_ref() {
             redraw_everything(&session.neovim_handler);
         }
-        if let Some(view) = self.views.get(&window_id) {
+        if let Some(view) = self.views.get(&over) {
             view.window.winit_window.request_redraw();
         }
-        true
     }
 
-    /// When the tab waiting to be taken gives up, if one is waiting.
-    pub fn pending_tab_drop_deadline(&self) -> Option<Instant> {
-        self.pending_tab_drop.map(|drop| drop.deadline)
-    }
-
-    /// Tears off a tab that no window took before its deadline, when it may be torn off.
-    /// @return whether this ended a tab drag
-    pub fn expire_pending_tab_drop(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        proxy: &EventLoopProxy<EventPayload>,
-    ) -> bool {
-        let Some(drop) = self.pending_tab_drop else {
-            return false;
-        };
-        if Instant::now() <= drop.deadline {
-            return false;
-        }
-        self.pending_tab_drop = None;
-        if !drop.may_tear_off {
-            // A tear-off would take the window itself, and the canvas it came from has nothing
-            // else to draw: the tab goes back on its strip, and no window is opened for it.
-            trace!("the tab of window {} stays: nothing would be left on its canvas", drop.window);
-            return true;
-        }
-        self.tear_off_tab(event_loop, proxy, drop.view, drop.window, drop.buffer);
-        true
-    }
-
-    /// Takes a window out of the view it was dragged from when the drag is let go.
+    /// Moves the window a statusline press was carrying to the canvas it was let go of over.
     ///
-    /// The press holds an implicit grab, so the release comes back to the view the press
-    /// started in even when the pointer is over another one. Which window the drop lands on
-    /// is therefore not known here: the window is put aside and the next view the pointer
-    /// turns up in finishes the move.
-    /// @return whether this release ended a drag out of this window
-    fn handle_dropped_window(&mut self, window_id: WindowId, event: &WindowEvent) -> bool {
-        let WindowEvent::MouseInput {
-            button: MouseButton::Left,
-            state: ElementState::Released,
-            ..
-        } = event
-        else {
-            return false;
-        };
-        let dragged = self
+    /// The compositor carried the drag, so the release never reached this window: it ends with
+    /// the report that names the window the drop happened over, which is the answer the press
+    /// could not give. Over its own window, or over nothing, the window stays where it is.
+    /// @return whether this ended such a drag
+    fn begin_pane_drop(&mut self, window_id: WindowId, over: Option<WindowId>) -> bool {
+        let dropped = self
             .views
             .get(&window_id)
-            .and_then(|view| view.window.mouse_manager.borrow_mut().take_dropped_window());
-        let Some(window) = dragged else {
+            .and_then(|view| view.window.mouse_manager.borrow_mut().take_dropped_pane());
+        let Some(window) = dropped else {
             return false;
         };
-        // Which window it lands on is not known yet: the grabbed pointer is still the
-        // release window's, so the one underneath is asked when it next sees the pointer.
-        // Letting go over the desktop says nothing, so the question expires: the handoff
-        // is part of the release, and a pointer arriving long after it is a fresh visit.
-        self.pending_drop = Some((window, Instant::now() + DROP_TIMEOUT));
-        true
-    }
-
-    /// Moves a dropped window to the window the pointer turned up in.
-    ///
-    /// The compositor hands the pointer back once the button is up, so the window under it
-    /// is the one that reports the pointer next. A press anywhere first means the drop went
-    /// nowhere, and is forgotten with it, as is an answer that comes too late.
-    /// @return whether this event finished a drop
-    fn finish_pending_drop(&mut self, window_id: WindowId, event: &WindowEvent) -> bool {
-        let Some((window, deadline)) = self.pending_drop else {
-            return false;
+        let Some(over) = over.filter(|over| *over != window_id) else {
+            trace!("window {window} let go of where it was");
+            return true;
         };
-        if Instant::now() > deadline {
-            self.pending_drop = None;
-            return false;
-        }
-        match event {
-            WindowEvent::MouseInput { state: ElementState::Pressed, .. } => {
-                self.pending_drop = None;
-                return false;
-            }
-            WindowEvent::CursorEntered { .. } | WindowEvent::CursorMoved { .. } => {}
-            _ => return false,
-        }
-        let Some(canvas) = self.views.get(&window_id).map(|view| view.canvas) else {
-            return false;
-        };
-        self.pending_drop = None;
-        let Some(session) = self.session.as_ref() else {
+        let Some(canvas) = self.views.get(&over).map(|view| view.canvas) else {
             return true;
         };
         trace!("window {window} dropped on canvas {canvas}");
-        session.commands.send(EditorCommand::MoveWindowToCanvas { window, canvas });
-        redraw_everything(&session.neovim_handler);
-        if let Some(view) = self.views.get(&window_id) {
+        if let Some(session) = self.session.as_ref() {
+            session.commands.send(EditorCommand::MoveWindowToCanvas { window, canvas });
+            redraw_everything(&session.neovim_handler);
+        }
+        if let Some(view) = self.views.get(&over) {
             view.window.winit_window.request_redraw();
         }
         true
@@ -2990,9 +3021,22 @@ impl WinitWindowWrapper {
     pub fn handle_draw_commands_for_canvas(&mut self, canvas: u64, batch: Vec<DrawCommand>) {
         if let Some(window_id) = self.window_for_canvas(canvas) {
             self.handle_draw_commands(window_id, batch);
-        } else if let Some(session_id) = self.session.as_ref().map(|session| session.session_id) {
-            self.handle_draw_commands_for_session(session_id, batch);
+            return;
         }
+        let Some(session_id) = self.session.as_ref().map(|session| session.session_id) else {
+            return;
+        };
+        if self.view_for_session(session_id).is_some() {
+            // The session is on screen elsewhere and this canvas has no OS window of its own:
+            // its cells have nowhere to go. Drawing them in another window would put them on
+            // screen where they do not belong, and a canvas that gets its window back is sent
+            // a redraw, which is what fills the renderer it then has.
+            trace!("{} draw commands for canvas {canvas}, which no OS window shows", batch.len());
+            return;
+        }
+        // Nothing of the session is on screen yet, and the session renderer is what holds the
+        // batch until there is: it is what asks for the first window.
+        self.handle_draw_commands_for_session(session_id, batch);
     }
 
     pub fn view_for_session(&self, session_id: SessionId) -> Option<WindowId> {

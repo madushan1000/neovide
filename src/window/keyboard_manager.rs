@@ -16,7 +16,6 @@ use winit::keyboard::PhysicalKey;
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
 use crate::bridge::NeovimHandler;
-use crate::bridge::RedrawEvent;
 use crate::bridge::SerialCommand;
 use crate::bridge::send_ui;
 use crate::profiling::tracy_named_frame;
@@ -66,7 +65,6 @@ impl KeyboardManager {
                     log::trace!("Key pressed {} {:?}", text, self.modifiers.state());
                     tracy_named_frame!("keyboard input");
                     send_ui(SerialCommand::Keyboard(text), neovim_handler);
-                    neovim_handler.send_redraw_event(RedrawEvent::Input);
                 }
             }
             WindowEvent::Ime(Ime::Commit(text)) => {

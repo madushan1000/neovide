@@ -200,7 +200,11 @@ pub enum EditorMode {
 pub enum WindowLayoutRequest {
     /// A split created window `win2` (grid `grid2`) from `win1` (grid `grid1`).
     /// `flags` is where it was asked to go: 0=below, 1=above, 2=right, 3=left.
-    Split { grid1: u64, win1: u64, grid2: u64, win2: u64, flags: u64 },
+    ///
+    /// `canvas` is what this client passed to `nvim_ui_win_split` when it asked for the new
+    /// window, and 0 for a split Neovim made itself: the split says which canvas the window it
+    /// made belongs on, so no client-side guess joins the two events.
+    Split { grid1: u64, win1: u64, grid2: u64, win2: u64, flags: u64, canvas: u64 },
     /// Neovim proposes this size for a window; the client may ignore it.
     Resize { grid: u64, window: u64, width: u64, height: u64 },
     /// Neovim would have equalized the window sizes.
@@ -451,6 +455,10 @@ pub enum RedrawEvent {
         comp_index: Option<u64>,
         screen_row: Option<u64>,
         screen_col: Option<u64>,
+        /// The float was configured with `relative = 'editor'`, so `anchor_row` and
+        /// `anchor_column` are offsets from its canvas's own top left rather than from the
+        /// anchor window's corner. Absent from a server that does not own layouts.
+        editor_relative: bool,
     },
     /// Display or reconfigure external window. The window should be displayed as a separate
     /// top-level window in the desktop environment, or something similar.
@@ -593,10 +601,6 @@ pub enum RedrawEvent {
     Suspend,
     NeovimSessionStarted,
     StartupMessageUiRestored,
-    /// The user typed or clicked. Not a server event: the client sends it to itself, so
-    /// that what is on screen for a moment — messages, mostly — can be retired on input
-    /// rather than on a screen change Neovim never announces.
-    Input,
     NeovideSetRedraw(bool),
     /// The statusline of a window, as runs.
     ///
@@ -673,14 +677,6 @@ pub enum RedrawEvent {
     TabCommand {
         canvas: u64,
         command: TabCommand,
-    },
-    /// The window the server made for a torn-off tab, for the canvas opening for it.
-    /// Not a server event: [`crate::bridge::ParallelCommand::TearOffTab`] asked for it.
-    TornOffTab {
-        /// The window the tab left.
-        source: u64,
-        window: u64,
-        canvas: u64,
     },
 }
 
@@ -1120,13 +1116,14 @@ fn parse_grid_scroll(grid_scroll_arguments: Vec<Value>) -> Result<RedrawEvent> {
 }
 
 fn parse_win_split(arguments: Vec<Value>) -> Result<RedrawEvent> {
-    let [grid1, win1, grid2, win2, flags] = extract_values(arguments)?;
+    let [grid1, win1, grid2, win2, flags, canvas] = extract_values(arguments)?;
     Ok(RedrawEvent::WindowLayout(WindowLayoutRequest::Split {
         grid1: parse_u64(grid1)?,
         win1: parse_handle_u64(win1)?,
         grid2: parse_u64(grid2)?,
         win2: parse_handle_u64(win2)?,
         flags: parse_u64(flags)?,
+        canvas: parse_u64(canvas)?,
     }))
 }
 
@@ -1279,7 +1276,7 @@ fn parse_window_anchor(value: Value) -> Result<WindowAnchor> {
 fn parse_win_float_pos(win_float_pos_arguments: Vec<Value>) -> Result<RedrawEvent> {
     let (
         [grid, _window, anchor, anchor_grid, anchor_row, anchor_column, mouse_enabled, z_index],
-        [comp_index, screen_row, screen_col],
+        [comp_index, screen_row, screen_col, editor_relative],
     ) = extract_values_with_optional(win_float_pos_arguments)?;
 
     Ok(RedrawEvent::WindowFloatPosition {
@@ -1293,6 +1290,7 @@ fn parse_win_float_pos(win_float_pos_arguments: Vec<Value>) -> Result<RedrawEven
         comp_index: comp_index.map(parse_u64).transpose()?,
         screen_row: screen_row.map(parse_u64).transpose()?,
         screen_col: screen_col.map(parse_u64).transpose()?,
+        editor_relative: editor_relative.map(parse_bool).transpose()?.unwrap_or(false),
     })
 }
 
@@ -1637,6 +1635,7 @@ mod tests {
                     Value::from(4),
                     Value::from(1002),
                     Value::from(3),
+                    Value::from(7),
                 ]
             )
             .as_slice(),
@@ -1646,6 +1645,7 @@ mod tests {
                 grid2: 4,
                 win2: 1002,
                 flags: 3,
+                canvas: 7,
             })]
         ));
 

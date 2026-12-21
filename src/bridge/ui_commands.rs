@@ -627,8 +627,11 @@ pub enum ParallelCommand {
     /// and Neovim is asked for something to show in it.
     FreshBuffer,
     /// Gives a torn-off tab a window of its own: the server splits `window` and the new one
-    /// takes `buffer`, and its handle comes back as [`RedrawEvent::TornOffTab`] so the
-    /// client can put it on the canvas that opened for it.
+    /// takes `buffer`, on `canvas`.
+    ///
+    /// The canvas travels with the request, so the `win_split` event of the window it makes
+    /// names it: the client places the window from that event alone, and has no use for the
+    /// handle the call returns.
     SplitWindow {
         window: u64,
         buffer: u64,
@@ -636,11 +639,16 @@ pub enum ParallelCommand {
     },
     /// Reports a click on a statusline strip this client drew: the `%@` item covering
     /// `column` in that window's 'statusline' runs, as it would if Neovim drew the strip.
+    ///
+    /// `count` is how many clicks that was, which the `%@` function gets as its second
+    /// argument: a real mouse carries it, and a click on a strip this client drew is the only
+    /// place it has to be said. 1 until the strip also says which cells an item claims.
     StatuslineClick {
         window: u64,
         column: u64,
         button: String,
         modifier: String,
+        count: u64,
     },
     FileDrop {
         path: String,
@@ -871,23 +879,13 @@ impl ParallelCommand {
                 .context("CloseWindow failed")
                 .map(|_value| ()),
             ParallelCommand::SplitWindow { window, buffer, canvas } => nvim
-                .call("nvim_ui_win_split", call_args![window as i64, buffer as i64])
+                .call("nvim_ui_win_split", call_args![window as i64, buffer as i64, canvas as i64])
                 .await
                 .context("SplitWindow failed")
                 .and_then(|value| match value {
-                    Ok(torn) => {
-                        if let Some(torn) = torn.as_u64() {
-                            // Both handles travel back: the split event names the new window
-                            // but not the canvas, and this names the canvas but not where the
-                            // server put the window. The editor needs both to place it.
-                            handler.send_redraw_event(RedrawEvent::TornOffTab {
-                                source: window,
-                                window: torn,
-                                canvas,
-                            });
-                        }
-                        Ok(())
-                    }
+                    // The window it made arrives as `win_split` with this canvas on it, which is
+                    // what places it; the handle itself has no reader.
+                    Ok(_) => Ok(()),
                     Err(err) => Err(anyhow::anyhow!("nvim_ui_win_split failed: {err:?}")),
                 }),
             ParallelCommand::RedrawAll => nvim
@@ -903,10 +901,10 @@ impl ParallelCommand {
                 .await
                 .context("RedrawWindow failed")
                 .map(|_value| ()),
-            ParallelCommand::StatuslineClick { window, column, button, modifier } => nvim
+            ParallelCommand::StatuslineClick { window, column, button, modifier, count } => nvim
                 .call(
                     "nvim_ui_win_statusline_click",
-                    call_args![window as i64, column as i64, button, modifier],
+                    call_args![window as i64, column as i64, button, modifier, count as i64],
                 )
                 .await
                 .context("StatuslineClick failed")

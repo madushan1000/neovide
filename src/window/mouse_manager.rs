@@ -256,6 +256,12 @@ pub struct MouseManager {
     last_statusline_click: Option<(Instant, u64)>,
     /// Whether the press still open left this OS window, which turns a resize into a move.
     drag_left_window: bool,
+    /// Whether the compositor carries the window of that press, which it does once the pill
+    /// left the canvas: from then on the release is the compositor's, and no pointer event is
+    /// ours.
+    pane_carried_by_compositor: bool,
+    /// The window that press is moving, kept while the compositor carries it.
+    pane_window: Option<u64>,
     /// The tab strip press still open, with the tab the user picked.
     tab_press: Option<TabPress>,
     /// Whether that press left this OS window, which turns a pick into a tear-off.
@@ -316,6 +322,8 @@ impl MouseManager {
             pointer_shape: PointerShape::Configured,
             last_statusline_click: None,
             drag_left_window: false,
+            pane_carried_by_compositor: false,
+            pane_window: None,
             tab_press: None,
             tab_left_window: false,
             tab_carried_by_compositor: false,
@@ -324,22 +332,44 @@ impl MouseManager {
         }
     }
 
-    /// The window whose statusline was dragged out of this window, taking the drag with it.
+    /// The window whose statusline a press dragged out of this OS window, once.
     ///
-    /// Only a drag that left the window counts: a press that ends inside is a resize or a
-    /// click, and the editor has already been told about it.
-    pub fn take_dropped_window(&mut self) -> Option<u64> {
-        if !self.drag_left_window {
+    /// Only a statusline press counts: a drag on any other boundary is a resize, and a press
+    /// that ends inside the window is a click. The press is left open, because the compositor
+    /// is about to own it: the drag it carries ends with a report of its own, not with a
+    /// pointer event here.
+    pub fn take_statusline_drag_out(&mut self) -> Option<u64> {
+        if !self.drag_left_window || self.pane_carried_by_compositor {
             return None;
         }
-        let press = self.separator_drag.take()?;
-        self.drag_left_window = false;
-        self.drag_details = None;
-        self.has_moved = false;
+        let press = self.separator_drag?;
         if !is_statusline_grid(press.grid) {
             return None;
         }
         press.grid.checked_sub(CHROME_GRID_BASE)
+    }
+
+    /// Records that the compositor carries the window the open press is moving.
+    pub fn carry_pane_with_compositor(&mut self, window: u64) {
+        self.pane_carried_by_compositor = true;
+        self.pane_window = Some(window);
+    }
+
+    /// The window that press was moving, as the drag the compositor carried ends.
+    ///
+    /// The release does not reach this window: the compositor held the pointer for the whole
+    /// drag, so what ends it is `WindowEvent::OutgoingDragEnded`. The press is closed here
+    /// with it, whatever the answer was.
+    pub fn take_dropped_pane(&mut self) -> Option<u64> {
+        if !self.pane_carried_by_compositor {
+            return None;
+        }
+        self.pane_carried_by_compositor = false;
+        self.drag_left_window = false;
+        self.separator_drag = None;
+        self.drag_details = None;
+        self.has_moved = false;
+        self.pane_window.take()
     }
 
     /// The tab dragged out of this window, as the group and the column it was picked at.
@@ -824,6 +854,9 @@ impl MouseManager {
                             modifier: editor_state
                                 .keyboard_manager
                                 .format_modifier_string("", true),
+                            // One click: a repeat is the popout gesture, which is this
+                            // client's and never reaches a `%@` item.
+                            count: 1,
                         },
                         neovim_handler,
                     );

@@ -87,6 +87,7 @@ use crate::running_tracker::RunningTracker;
 use crate::settings::Settings;
 use crate::units::GridRect;
 use crate::units::GridSize;
+use crate::window::CanvasUse;
 use crate::window::EventPayload;
 use crate::window::SessionId;
 use crate::window::UserEvent;
@@ -145,6 +146,13 @@ pub struct AnchorInfo {
     pub anchor_type: WindowAnchor,
     pub anchor_left: f64,
     pub anchor_top: f64,
+    /// The offsets are from the canvas's own top left, not from the anchor window's corner.
+    ///
+    /// True for a float a plugin configured with `relative = 'editor'` under a client-owned
+    /// layout: the anchor grid names the canvas the float belongs on, and the offsets are the
+    /// plugin's own, so adding the anchor's position would place a float that centres itself
+    /// for the whole editor wherever the anchor window happens to be.
+    pub editor_relative: bool,
     pub sort_order: SortOrder,
 }
 
@@ -263,7 +271,11 @@ const CHROME_STYLE_BASE: u64 = 1 << 50;
 pub(crate) const SEPARATOR_GRID_BASE: u64 = 1 << 41;
 
 /// How many ids one canvas's separators take, so two canvases cannot collide.
-const SEPARATOR_STRIDE: u64 = 1_000;
+///
+/// A canvas has at most one separator per pane, so a stride of a million is far past what a
+/// layout can hold; the point of the number is that `separator_grid` can assert the id stays
+/// inside the separator range instead of overlapping the next canvas's.
+const SEPARATOR_STRIDE: u64 = 1 << 20;
 
 /// Fewest columns a pane keeps when a separator is dragged past it.
 ///
@@ -316,8 +328,15 @@ fn tab_drop_grid(canvas: u64, edge: u64) -> u64 {
 
 /// The statusline strip of the window with handle `window`.
 ///
-/// A window belongs to exactly one canvas, so its handle already tells the strips apart.
-fn statusline_grid(window: u64) -> u64 { CHROME_GRID_BASE + window }
+/// A window belongs to exactly one canvas, so its handle already tells the strips apart — as
+/// long as the handle fits the range, which the assertion says rather than assumes.
+fn statusline_grid(window: u64) -> u64 {
+    debug_assert!(
+        window < SEPARATOR_GRID_BASE - CHROME_GRID_BASE,
+        "window handle {window} does not fit the statusline range"
+    );
+    CHROME_GRID_BASE + window
+}
 
 /// The footer strip of `canvas`.
 fn cmdline_grid(canvas: u64) -> u64 { CMDLINE_GRID_BASE + canvas }
@@ -326,11 +345,30 @@ fn cmdline_grid(canvas: u64) -> u64 { CMDLINE_GRID_BASE + canvas }
 fn message_grid(canvas: u64) -> u64 { MESSAGE_GRID_BASE + canvas }
 
 /// The tab strip of the window with handle `window`.
-fn tabline_grid(window: u64) -> u64 { TABLINE_GRID_BASE + window }
+fn tabline_grid(window: u64) -> u64 {
+    debug_assert!(
+        window < DRAG_PILL_GRID_ID - TABLINE_GRID_BASE,
+        "window handle {window} does not fit the tab strip range"
+    );
+    TABLINE_GRID_BASE + window
+}
 
 /// The separator strip at `index` on `canvas`.
+///
+/// Both numbers are bounded rather than trusted: the offset has to stay inside this canvas's
+/// stride, and the whole id inside the separator range, or it would be read as another kind
+/// of strip and one canvas's separator would draw over another's.
 fn separator_grid(canvas: u64, index: usize) -> u64 {
-    SEPARATOR_GRID_BASE + canvas * SEPARATOR_STRIDE + index as u64
+    debug_assert!(
+        (index as u64) < SEPARATOR_STRIDE,
+        "canvas {canvas} has more separators than its id range holds"
+    );
+    let offset = canvas * SEPARATOR_STRIDE + index as u64;
+    debug_assert!(
+        offset < CMDLINE_GRID_ID - SEPARATOR_GRID_BASE,
+        "separator {index} of canvas {canvas} does not fit the separator range"
+    );
+    SEPARATOR_GRID_BASE + offset
 }
 
 /// Whether `grid` is a strip this client draws itself: a statusline, a separator, the
@@ -526,6 +564,17 @@ pub enum EditorCommand {
     ShowTabDrop { canvas: u64, at: (f32, f32) },
     /// The drag that was over `canvas` left it, or was let go of: take the outline down.
     HideTabDrop,
+    /// A statusline press left its OS window and is moving `window` to another one.
+    ///
+    /// The window layer cannot ask for the pill's text itself: the buffer a window shows is
+    /// the editor's. It answers with [`UserEvent::StartPaneDrag`].
+    RequestPaneDrag { window: u64 },
+    /// Asks for a canvas to open an OS window on, for `use_for`.
+    ///
+    /// The window layer does not mint canvas ids: a canvas keeps its memory after its OS window
+    /// is closed, so an id handed out twice would give a new canvas another one's shape. The
+    /// answer is [`UserEvent::CanvasGranted`].
+    RequestCanvas(CanvasUse),
     /// Opens an OS window of its own for the tab showing `buffer` in `window`'s strip.
     ///
     /// A canvas gains windows by taking them from another one, and a tab's buffer needs a
@@ -644,18 +693,6 @@ pub struct Editor {
     tabs: HashMap<u64, Vec<u64>>,
     /// What each buffer's tab is drawn from, as Neovim last sent it.
     tab_labels: HashMap<u64, TabLabel>,
-    /// Windows a torn-off tab is being split from, with the canvas the new window belongs
-    /// on and the window it will be.
-    ///
-    /// The two events that describe a tear-off arrive in either order, and only together do
-    /// they say what is going on: the reply names the new window but not where the server put
-    /// it, the split says both but not which canvas to use. Whichever arrives second uses
-    /// this to place the window on its canvas instead of beside its source, so it is never
-    /// drawn where it would only flash. A split whose window is not the one recorded here is
-    /// the user's own `:split`, and is left alone.
-    tearing_off: HashMap<u64, (u64, u64)>,
-    /// Torn-off windows whose split has not been placed yet, by the canvas they belong on.
-    torn_off: HashMap<u64, u64>,
     /// The buffer each window last reported, so a buffer that becomes current can be told
     /// from one that has not stopped being current.
     tab_current: HashMap<u64, u64>,
@@ -696,6 +733,23 @@ pub struct Editor {
     saved_trees: HashMap<u64, HashMap<u64, Node>>,
     /// The tabpage whose windows are on screen: the handle the last reset named.
     showing_tabpage: u64,
+    /// Windows that belong on a canvas whose OS window has been closed, by canvas.
+    ///
+    /// A canvas outlives the window that showed it: a tabpage with fewer windows than there
+    /// are OS windows leaves one with nothing of its own to draw, and the window is closed
+    /// rather than left blank. The tabpage that needs that canvas again gets the window back,
+    /// and what arrives for it in the meantime waits here — a window in a tree is a window the
+    /// layout pass draws, and there is nothing to draw it into until the window is back.
+    parked: HashMap<u64, Vec<(u64, u64)>>,
+    /// Canvases an OS window has been asked for, so a second arrival asks once.
+    reopening: HashSet<u64>,
+    /// Whether the windows of the set named by the last `win_layout_reset` are arriving.
+    ///
+    /// Everything the old set had is dropped when the reset arrives, so until the new set has
+    /// announced itself no canvas has anything to draw. What is left over when it has is a
+    /// canvas with nothing of the *current* tabpage on it, which is closed rather than left
+    /// showing an empty window.
+    awaiting_set: bool,
     /// The windows Neovim says it is tiling, and the grid each one draws into.
     ///
     /// The tree is built from layout requests, so a request the client cannot map leaves
@@ -803,8 +857,6 @@ impl Editor {
             tabs: HashMap::new(),
             tab_labels: HashMap::new(),
             tab_current: HashMap::new(),
-            tearing_off: HashMap::new(),
-            torn_off: HashMap::new(),
             tab_runs: HashMap::new(),
             tab_strips: HashSet::new(),
             tab_style: 0,
@@ -815,6 +867,9 @@ impl Editor {
             tab_drop_target: None,
             saved_trees: HashMap::new(),
             showing_tabpage: FIRST_TABPAGE,
+            parked: HashMap::new(),
+            reopening: HashSet::new(),
+            awaiting_set: false,
             server_tiled: HashMap::new(),
             cmdline: None,
             focused_canvas: DEFAULT_CANVAS,
@@ -980,6 +1035,10 @@ impl Editor {
                 // the same batch, in whichever order Neovim picks.
                 if self.ext_windows {
                     self.check_server_windows();
+                    if self.awaiting_set {
+                        self.awaiting_set = false;
+                        self.close_leftover_canvases();
+                    }
                 }
                 #[cfg(target_os = "macos")]
                 {
@@ -1035,12 +1094,6 @@ impl Editor {
             RedrawEvent::CursorGoto { grid, column: left, row: top } => {
                 tracy_zone!("EditorCursorGoto");
                 self.set_cursor_position(grid, left, top);
-            }
-            RedrawEvent::Input => {
-                // The user did something. Neovim only closes a message area when it redraws
-                // the screen, which it may not do for a key that changes nothing (`j` at
-                // the end of a buffer), so the client retires its own band here.
-                self.dismiss_messages();
             }
             RedrawEvent::Resize { grid, width, height } => {
                 tracy_zone!("EditorResize");
@@ -1135,26 +1188,24 @@ impl Editor {
                     // out a new grid for a window it resized, and reading the canvas off
                     // the grid would pull a window the client moved back to the default
                     // one.
-                    let placed_off = self.torn_off.remove(&window);
                     self.server_tiled.insert(window, grid);
-                    let canvas = placed_off
-                        .or_else(|| self.canvas_holding(window))
-                        .unwrap_or_else(|| self.canvas_id_of(grid));
-                    self.restore_replaced_tree(canvas, window);
-                    // A window of a replaced set has no `win_split` to place it: the set is
-                    // announced as a whole, so the client is what decides where each one
-                    // goes. `upsert` would only refresh a window a tree already holds and
-                    // drop the rest, which is how a tabpage with several windows arrived as
-                    // one; `adopt` places a window the tree does not hold and refreshes the
-                    // grid of one it does, which is both cases.
-                    if !self.canvas_mut(canvas).layout.adopt(window, grid) {
-                        debug!("win_pos for window {window} (grid {grid}) found nowhere to go");
+                    // A window of a replaced set has no canvas holding it yet: which one it
+                    // belongs on is the tabpage's own answer (the canvas its tree was left
+                    // on), and for a tabpage that was never shown one, a canvas that has
+                    // nothing of this set on it yet. A window a tear-off asked for is not here
+                    // at all: its `win_split` names the canvas, and that is where it goes.
+                    let held = self.canvas_holding(window);
+                    let home = held
+                        .or_else(|| self.saved_canvas_of(window))
+                        .or_else(|| self.awaiting_set.then(|| self.unused_canvas()).flatten());
+                    let canvas = home.unwrap_or_else(|| self.canvas_id_of(grid));
+                    if !self.canvases.contains_key(&canvas) {
+                        // Its OS window was closed, and the canvas is asked for again rather
+                        // than replaced: the window waits for one to draw it in.
+                        self.park_window(canvas, window, grid);
+                        return;
                     }
-                    self.canvas_of_grid.insert(grid, canvas);
-                    self.apply_layout();
-                    if placed_off.is_some() {
-                        self.redraw_window(window);
-                    }
+                    self.place_window(canvas, window, grid, held.is_none());
                 } else {
                     self.set_window_position(
                         grid,
@@ -1178,6 +1229,7 @@ impl Editor {
                 comp_index,
                 screen_row,
                 screen_col,
+                editor_relative,
                 ..
             } => {
                 tracy_zone!("EditorWindowFloatPosition");
@@ -1204,6 +1256,7 @@ impl Editor {
                     anchor_type,
                     anchor_left,
                     anchor_top,
+                    editor_relative,
                     sort_order,
                 };
                 self.set_window_float_position(grid, anchor, screen_col, screen_row)
@@ -1424,9 +1477,6 @@ impl Editor {
             RedrawEvent::TabCommand { canvas, command } => {
                 self.handle_tab_command(canvas, command);
             }
-            RedrawEvent::TornOffTab { source, window, canvas } => {
-                self.finish_tear_off(source, window, canvas);
-            }
             RedrawEvent::WinStatusline { window, runs } => {
                 self.statuslines.insert(window, runs);
                 // Only the strip that was sent is redrawn: a statusline arrives on every
@@ -1585,21 +1635,24 @@ impl Editor {
             return;
         }
         match request {
-            WindowLayoutRequest::Split { grid2, win2, win1, flags, .. } => {
+            WindowLayoutRequest::Split { grid2, win2, win1, flags, canvas, .. } => {
                 let Some(edge) = Edge::from_flags(flags) else {
                     warn!("unknown split direction {flags}, rebuilding from the window set");
                     return;
                 };
-                // A window split off to tear a tab out of its group belongs on the canvas
-                // that is opening for it, not beside its source: placing it here means it is
-                // never drawn where it would only flash.
-                if let Some((canvas, expected)) = self.tearing_off.remove(&win1)
-                    && expected == win2
-                {
-                    trace!("torn-off split for window {win2} lands on canvas {canvas}");
-                    self.torn_off.remove(&win2);
-                    self.canvas_mut(canvas).layout.adopt(win2, grid2);
+                // A window asked for *for* a canvas — a tab torn off a strip — belongs on that
+                // canvas, not beside its source: the request named it, so placing it here means
+                // it is never drawn where it would only flash. A split Neovim made itself names
+                // no canvas and goes wherever the window it split is.
+                if canvas != 0 {
+                    trace!("split for window {win2} is for canvas {canvas}");
+                    let state = self.canvas_mut(canvas);
+                    if state.layout.holds(win2) {
+                        state.layout.remove(grid2);
+                    }
+                    state.layout.adopt(win2, grid2);
                     self.canvas_of_grid.insert(grid2, canvas);
+                    self.restore_replaced_tree(canvas, win2);
                     self.apply_layout();
                     self.redraw_window(win2);
                     return;
@@ -1652,6 +1705,9 @@ impl Editor {
                 // Keeping them would have the next frame adopt them back onto a canvas; the
                 // ones that are still tiled announce themselves in the same batch.
                 self.server_tiled.clear();
+                // The set that replaced it is what says which canvases have something to
+                // draw; what none of its windows land on is closed when the batch is done.
+                self.awaiting_set = true;
                 trace!(
                     "window set replaced: on tabpage {tabpage}, {} canvases, {} tabpages kept",
                     self.canvases.len(),
@@ -1788,11 +1844,15 @@ impl Editor {
     }
 
     /// The canvas `grid` is laid out on.
+    ///
+    /// A canvas whose OS window was closed is still a canvas: a window waiting for it to come
+    /// back has its cells routed there, where nothing draws them, rather than to the window
+    /// the user is looking at.
     fn canvas_id_of(&self, grid: u64) -> u64 {
         self.canvas_of_grid
             .get(&grid)
             .copied()
-            .filter(|id| self.canvases.contains_key(id))
+            .filter(|id| self.canvases.contains_key(id) || self.parked.contains_key(id))
             .unwrap_or_else(|| self.some_canvas())
     }
 
@@ -1959,6 +2019,130 @@ impl Editor {
         self.saved_trees.remove(&tabpage);
     }
 
+    /// Puts `window`, drawing into `grid`, on `canvas`.
+    ///
+    /// A window of a replaced set has no `win_split` to place it: the set is announced as a
+    /// whole, so the client is what decides where each one goes. `upsert` would only refresh a
+    /// window a tree already holds and drop the rest, which is how a tabpage with several
+    /// windows arrived as one; `adopt` places a window the tree does not hold and refreshes
+    /// the grid of one it does, which is both cases.
+    ///
+    /// `moved` is a window put on a canvas of its own by a gesture: its cells are drawn by a
+    /// renderer that holds none of them, so its grid is sent again.
+    fn place_window(&mut self, canvas: u64, window: u64, grid: u64, moved: bool) {
+        self.restore_replaced_tree(canvas, window);
+        if !self.canvas_mut(canvas).layout.adopt(window, grid) {
+            debug!("win_pos for window {window} (grid {grid}) found nowhere to go");
+        }
+        self.canvas_of_grid.insert(grid, canvas);
+        self.apply_layout();
+        if moved {
+            self.redraw_window(window);
+        }
+    }
+
+    /// Holds `window` until `canvas` has an OS window to draw it in, and asks for one.
+    ///
+    /// The canvas is one this client closed when a tabpage had nothing for it, so it is asked
+    /// for by name: the window layer opens it again where the closed one was, and reports the
+    /// canvas, which is when the window is put on it.
+    fn park_window(&mut self, canvas: u64, window: u64, grid: u64) {
+        let waiting = self.parked.entry(canvas).or_default();
+        match waiting.iter_mut().find(|(held, _)| *held == window) {
+            // `win_pos` is announced more than once for a window while it is not drawn, and
+            // the last grid it names is the one it is drawn into.
+            Some(held) => held.1 = grid,
+            None => {
+                trace!("window {window} waits for canvas {canvas} to have an OS window");
+                waiting.push((window, grid));
+            }
+        }
+        // Kept so the canvas it is waiting for is where its cells would go: nothing draws them
+        // until the window is back, and drawing them somewhere else puts them on screen there.
+        self.canvas_of_grid.insert(grid, canvas);
+        if self.reopening.insert(canvas) {
+            let payload = EventPayload::for_canvas(UserEvent::ReopenCanvas { canvas }, canvas);
+            let _ = self.event_loop_proxy.send_event(payload);
+        }
+    }
+
+    /// Lays the windows that were waiting for `canvas` on it.
+    ///
+    /// The window layer reports a canvas with an OS window, which is the moment the windows
+    /// held for it have some place to be drawn.
+    fn place_parked(&mut self, canvas: u64) {
+        self.reopening.remove(&canvas);
+        let Some(windows) = self.parked.remove(&canvas) else {
+            return;
+        };
+        for (window, grid) in windows {
+            trace!("canvas {canvas} takes waiting window {window} (grid {grid})");
+            self.restore_replaced_tree(canvas, window);
+            if !self.canvas_mut(canvas).layout.adopt(window, grid) {
+                debug!("waiting window {window} found nowhere to go on canvas {canvas}");
+            }
+            self.canvas_of_grid.insert(grid, canvas);
+            self.redraw_window(window);
+        }
+        self.apply_layout();
+    }
+
+    /// The canvas whose remembered tree for the tabpage on screen holds `window`.
+    ///
+    /// The shape of a tabpage is filed under the canvas it was left on, so that is the canvas
+    /// a window of it belongs on — whether or not that canvas still has an OS window.
+    fn saved_canvas_of(&self, window: u64) -> Option<u64> {
+        self.saved_trees
+            .get(&self.showing_tabpage)?
+            .iter()
+            .find_map(|(canvas, root)| Layout::tree_holds(root, window).then_some(*canvas))
+    }
+
+    /// A canvas with nothing of the tabpage that is arriving on it yet.
+    ///
+    /// Neovim draws one tabpage, so a window of the set that arrives is the only thing a
+    /// canvas can put on screen. The first one goes to the focused canvas, because that is
+    /// the window the user is looking at; each one after it to a canvas that is still empty,
+    /// so a tabpage spreads over the OS windows that are there instead of piling onto one and
+    /// leaving the rest blank.
+    fn unused_canvas(&self) -> Option<u64> {
+        let empty =
+            |id: &u64| self.canvases.get(id).is_some_and(|state| state.layout.leaves().is_empty());
+        if empty(&self.focused_canvas) {
+            return Some(self.focused_canvas);
+        }
+        self.canvases.keys().copied().filter(empty).min()
+    }
+
+    /// Whether `window` is waiting for a canvas to have an OS window.
+    fn is_parked(&self, window: u64) -> bool {
+        self.parked.values().flatten().any(|(parked, _)| *parked == window)
+    }
+
+    /// Closes the OS windows of the canvases the tabpage that just arrived has nothing for.
+    ///
+    /// A canvas is only a tiling area, and a tabpage is a layout scope: one that none of the
+    /// arriving windows landed on has no cells to show, and an OS window drawing nothing is
+    /// what a user reads as broken. It goes the same way a canvas that ran out of windows
+    /// already does, and keeps the shape it was left in so the tabpage that needs it comes
+    /// back to it.
+    fn close_leftover_canvases(&mut self) {
+        let empty: Vec<u64> = self
+            .canvases
+            .iter()
+            .filter(|(_, state)| state.layout.leaves().is_empty())
+            .map(|(id, _)| *id)
+            .collect();
+        if empty.len() == self.canvases.len() {
+            // Nothing arrived, so this is not a set that spread: closing every window would
+            // leave the session with none.
+            return;
+        }
+        for canvas in empty {
+            self.drop_canvas(canvas);
+        }
+    }
+
     /// Puts a canvas's tree from before the reset back, if `window` belongs in it.
     ///
     /// The first window that asks for a canvas decides: if the tabpage it belongs to is
@@ -2020,6 +2204,11 @@ impl Editor {
         // the tree lost can still be read.
         let canvas = self.focused_canvas;
         for (window, grid) in missing {
+            if self.is_parked(window) {
+                // Waiting for the canvas it belongs on to have an OS window again, which is
+                // a place, not a missing leaf.
+                continue;
+            }
             warn!("putting window {window} (grid {grid}) back on canvas {canvas}");
             if self.canvas_mut(canvas).layout.adopt(window, grid) {
                 self.canvas_of_grid.insert(grid, canvas);
@@ -2108,11 +2297,10 @@ impl Editor {
         // Nothing is left to show a grid that was only here, and the id will come back: a
         // mapping kept for it would route a later window's draws to a canvas that is gone.
         self.canvas_of_grid.retain(|_, held| *held != canvas);
-        // Same for the memory of where a tabpage's windows were: the OS window that showed
-        // them is closed, and the client has no way to open another for that canvas.
-        for trees in self.saved_trees.values_mut() {
-            trees.remove(&canvas);
-        }
+        // The memory of where a tabpage's windows were is kept: the OS window is closed, but
+        // the canvas comes back to the same shape when a tabpage that needs it does.
+        self.parked.remove(&canvas);
+        self.reopening.remove(&canvas);
         self.applied_order.remove(&canvas);
         self.applied_rects.remove(&canvas);
         self.cmdline_drawn.remove(&canvas);
@@ -2130,6 +2318,22 @@ impl Editor {
         }
         let payload = EventPayload::for_canvas(UserEvent::CanvasEmptied { canvas }, canvas);
         let _ = self.event_loop_proxy.send_event(payload);
+    }
+
+    /// An id no canvas, remembered canvas or waiting window is using.
+    ///
+    /// A canvas that loses its OS window keeps what it was: its tree stays filed under the
+    /// tabpage it was left on, and the windows that arrive for it wait in `parked`. An id
+    /// handed out twice would give a new canvas that other one's shape and windows, so all of
+    /// it is what the search skips. Canvas 0 is Neovim's own grid and is never granted.
+    fn next_canvas(&self) -> u64 {
+        (1..)
+            .find(|id| {
+                !self.canvases.contains_key(id)
+                    && !self.parked.contains_key(id)
+                    && !self.saved_trees.values().any(|trees| trees.contains_key(id))
+            })
+            .unwrap_or(DEFAULT_CANVAS)
     }
 
     /// Applies a request from the window layer.
@@ -2151,6 +2355,8 @@ impl Editor {
                             self.default_colors.clone(),
                         ))],
                     );
+                    // A canvas opened again for windows that were waiting for it.
+                    self.place_parked(canvas);
                 }
                 self.apply_layout();
             }
@@ -2198,6 +2404,33 @@ impl Editor {
             }
             EditorCommand::ShowTabDrop { canvas, at } => self.show_tab_drop(canvas, at),
             EditorCommand::HideTabDrop => self.hide_tab_drop(),
+            EditorCommand::RequestPaneDrag { window } => {
+                // The drag is the view's the press started in, which is the canvas holding it.
+                let Some(canvas) = self.canvas_holding(window) else {
+                    return;
+                };
+                let Some(title) = self
+                    .tab_current
+                    .get(&window)
+                    .and_then(|buffer| self.tab_labels.get(buffer))
+                    .map(group_title)
+                else {
+                    return;
+                };
+                let (foreground, background) = self.attr_colors(self.tab_selected_style);
+                let payload = EventPayload::for_canvas(
+                    UserEvent::StartPaneDrag { window, title, foreground, background },
+                    canvas,
+                );
+                let _ = self.event_loop_proxy.send_event(payload);
+            }
+            EditorCommand::RequestCanvas(use_for) => {
+                let canvas = self.next_canvas();
+                trace!("canvas {canvas} granted for {use_for:?}");
+                let payload =
+                    EventPayload::for_canvas(UserEvent::CanvasGranted { canvas, use_for }, canvas);
+                let _ = self.event_loop_proxy.send_event(payload);
+            }
             EditorCommand::TearOffTab { window, buffer, canvas } => {
                 trace!("tear off buffer {buffer} of window {window} onto canvas {canvas}");
                 if !self.tabs.get(&window).is_some_and(|tabs| tabs.contains(&buffer)) {
@@ -2600,28 +2833,6 @@ impl Editor {
         if let Some(handler) = get_active_handler() {
             send_ui(ParallelCommand::RedrawWindow { window }, &handler);
         }
-    }
-
-    /// Puts the window the server made for a torn-off tab onto its canvas.
-    ///
-    /// If the split event got there first the window is already in a canvas, and moving it is
-    /// all that is left. If not, the two are recorded so that whichever of the split and the
-    /// window's `win_pos` arrives next places it.
-    fn finish_tear_off(&mut self, source: u64, window: u64, canvas: u64) {
-        trace!(
-            "torn off {window} from {source} for canvas {canvas} grid={:?}",
-            self.grid_of(window)
-        );
-        self.tearing_off.remove(&source);
-        if let Some(grid) = self.grid_of(window) {
-            self.torn_off.remove(&window);
-            if self.move_to_canvas(grid, canvas) {
-                self.redraw_window(window);
-            }
-            return;
-        }
-        self.tearing_off.insert(source, (canvas, window));
-        self.torn_off.insert(window, canvas);
     }
 
     /// The buffer whose tab covers `column` of `window`'s strip, as it was last drawn.
@@ -3769,6 +3980,7 @@ impl Editor {
         self.canvas_of_grid.insert(grid, float_canvas);
 
         let parent_position = self.get_window_top_left(anchor.anchor_grid_id);
+        let float_area = self.layout_canvas(float_canvas);
         if let Some(window) = self.windows.get_mut(&grid) {
             let width = window.get_width();
             let height = window.get_height();
@@ -3787,10 +3999,18 @@ impl Editor {
                         .anchor_type
                         .modified_top_left(anchor.anchor_left, anchor.anchor_top, width, height);
 
-                    if let Some((parent_left, parent_top)) = parent_position {
+                    if !anchor.editor_relative
+                        && let Some((parent_left, parent_top)) = parent_position
+                    {
                         modified_left += parent_left;
                         modified_top += parent_top;
                     }
+                    let (left, top) = Self::clamped_to_canvas(
+                        float_area,
+                        (modified_left, modified_top),
+                        width as f64,
+                        height as f64,
+                    );
 
                     // Only update the sort order if it's the first position request (no anchor_info), or
                     // the z_index changes
@@ -3803,7 +4023,7 @@ impl Editor {
                     } else {
                         anchor.sort_order.clone()
                     };
-                    (modified_left, modified_top, sort_order)
+                    (left, top, sort_order)
                 };
             let mut anchor = anchor;
             anchor.sort_order = sort_order;
@@ -3837,11 +4057,32 @@ impl Editor {
             window.get_width(),
             window.get_height(),
         );
-        if let Some((parent_left, parent_top)) = self.get_window_top_left(anchor.anchor_grid_id) {
+        // An editor-relative float's offsets are already from the canvas's top left, which is
+        // where this places everything; the anchor window only says which canvas it is on.
+        if !anchor.editor_relative
+            && let Some((parent_left, parent_top)) = self.get_window_top_left(anchor.anchor_grid_id)
+        {
             left += parent_left;
             top += parent_top;
         }
-        Some((left, top))
+        let canvas = self.canvas_id_of(anchor.anchor_grid_id);
+        Some(Self::clamped_to_canvas(
+            self.layout_canvas(canvas),
+            (left, top),
+            window.get_width() as f64,
+            window.get_height() as f64,
+        ))
+    }
+
+    /// `position` pulled inside `canvas`, leaving `width` by `height` cells of the float visible.
+    ///
+    /// A plugin that centres itself for the whole editor asks for a place that a canvas holding
+    /// a split does not have: the float is drawn over the canvas, so a place off it means a
+    /// float that is not drawn at all.
+    fn clamped_to_canvas(area: Size, position: (f64, f64), width: f64, height: f64) -> (f64, f64) {
+        let left = position.0.min((area.width as f64 - width).max(0.0)).max(0.0);
+        let top = position.1.min((area.height as f64 - height).max(0.0)).max(0.0);
+        (left, top)
     }
 
     /// Puts every float back on its anchor, after the layout moved one.
@@ -3904,6 +4145,9 @@ impl Editor {
             anchor_type: WindowAnchor::NorthWest,
             anchor_left: 0.0,
             anchor_top: grid_top as f64,
+            // The band is placed by this client against its own canvas, not from an offset a
+            // plugin configured.
+            editor_relative: false,
             sort_order: SortOrder {
                 z_index,
                 composition_order: comp_index.unwrap_or(self.composition_order),

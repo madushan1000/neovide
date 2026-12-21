@@ -109,6 +109,18 @@ pub enum MacShortcutCommand {
     ShowEditorSwitcher,
 }
 
+/// What a canvas is being asked for.
+///
+/// Carried both ways: the window layer asks for a canvas because a gesture needs one, and the
+/// editor names what it granted, so the answer is applied to the gesture that asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CanvasUse {
+    /// An OS window for the tab showing `buffer` in `window`'s strip.
+    TearOff { window: u64, buffer: u64 },
+    /// An OS window for `window`, or for the window the cursor is in.
+    Popout { window: Option<u64> },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum UserEvent {
     DrawCommandBatch(Vec<DrawCommand>),
@@ -162,6 +174,36 @@ pub enum UserEvent {
     },
     /// A canvas ran out of windows, so the OS window showing it has nothing left to draw.
     CanvasEmptied {
+        canvas: u64,
+    },
+    /// The compositor is asked to carry the window a statusline press is dragging.
+    ///
+    /// A press on a statusline that leaves its OS window moves that window to the one it is
+    /// let go of over. Which one that is cannot be read from the release — the press holds an
+    /// implicit grab, so the release comes back to the window it started in — so the drag is
+    /// handed over the way a tab drag is, and the answer arrives with its end.
+    StartPaneDrag {
+        /// The window being moved.
+        window: u64,
+        /// What the pill under the pointer says: the buffer that window shows.
+        title: String,
+        foreground: Option<Color4f>,
+        background: Option<Color4f>,
+    },
+    /// The editor granted a canvas, which is what an OS window is opened on.
+    ///
+    /// A canvas id belongs to the editor, which is what keeps a canvas after its OS window is
+    /// gone, so the window layer asks for one instead of minting its own.
+    CanvasGranted {
+        canvas: u64,
+        use_for: CanvasUse,
+    },
+    /// A canvas has windows but no OS window to draw them in, so one is opened for it.
+    ///
+    /// What a tabpage that needs a canvas back asks for: the canvas was closed when a
+    /// tabpage with fewer windows had nothing to put on it, and this is the same canvas
+    /// coming back to the place its window was closed in.
+    ReopenCanvas {
         canvas: u64,
     },
     /// A tab dragged off its strip left the canvas the strip is on, so the compositor is

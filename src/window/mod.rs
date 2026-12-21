@@ -12,6 +12,7 @@ mod wrapper;
 pub use application::Application;
 pub use application::ShouldRender;
 pub use error_window::show_error_window;
+pub use events::CanvasUse;
 pub use events::EventPayload;
 pub use events::EventTarget;
 #[cfg(target_os = "macos")]

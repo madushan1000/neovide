@@ -24,12 +24,11 @@ vim.o.lazyredraw = false
 vim.o.termguicolors = true
 
 -- A client-owned layout switches a window from one buffer to another to change tabs, which
--- abandons the buffer it showed. Without 'hidden' that is E37 and the tab cannot be opened,
--- so it is on: the tab strip is the client's, and it is what decides what a window shows.
+-- abandons the buffer it showed. Without 'hidden' that is E37 for a modified buffer and the tab
+-- cannot be opened at all, so it is on: the tab strip is the client's, and it is what decides
+-- what a window shows. It is the one option the mode requires — see |ui-ext-windows|.
 if args.layout_owned then
     vim.o.hidden = true
-    -- Neovim's own tabline is the client's now, so the server keeps no row for it.
-    vim.o.showtabline = 0
 end
 
 local function set_default_window_title()
