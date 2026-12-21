@@ -415,22 +415,6 @@ impl Handler for NeovimHandler {
                 }
                 None => warn!("neovide.force_click called with invalid arguments: {arguments:?}"),
             },
-            "neovide.tab_entered" => {
-                let [window, buffer, name, modified, ..] = arguments.as_slice() else {
-                    warn!("neovide.tab_entered called with invalid arguments: {arguments:?}");
-                    return;
-                };
-                if let (Some(window), Some(buffer), Some(name)) =
-                    (window.as_u64(), buffer.as_u64(), name.as_str())
-                {
-                    self.send_redraw_event(RedrawEvent::TabEntered {
-                        window,
-                        buffer,
-                        name: name.to_owned(),
-                        modified: modified.as_bool().unwrap_or(false),
-                    });
-                }
-            }
             "neovide.popout" => {
                 let _ = self.proxy.lock().unwrap().send_event(EventPayload::all(
                     crate::window::UserEvent::PopoutWindow { window: None },

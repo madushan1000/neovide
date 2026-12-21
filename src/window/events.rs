@@ -5,6 +5,7 @@
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use skia_safe::Color4f;
 use winit::event::DeviceId;
 use winit::window::Theme;
 
@@ -171,8 +172,11 @@ pub enum UserEvent {
     /// is what the image the compositor carries is drawn of.
     StartTabDrag {
         title: String,
-        foreground: Option<u32>,
-        background: Option<u32>,
+        foreground: Option<Color4f>,
+        background: Option<Color4f>,
+        /// The buffer the tab shows: the tab itself, so a drop never has to name it by the
+        /// column it was picked at.
+        buffer: u64,
         /// Whether the tab may be torn off into an OS window opened for it.
         ///
         /// False for a group's last tab on a canvas of one window: the tear-off would take the

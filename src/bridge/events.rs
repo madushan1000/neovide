@@ -216,20 +216,21 @@ pub enum WindowLayoutRequest {
     MoveCursor { direction: u64, count: u64 },
     /// The visible window set was replaced (a tabpage change).
     LayoutReset { tabpage: u64 },
+    /// Tabpage `tabpage` is gone (`:tabclose`, `:tabonly`, a `:quit` on its last
+    /// window). Nothing else says so: it is absent from the next `LayoutReset`
+    /// rather than named by it.
+    TabpageClose { tabpage: u64 },
 }
 
-/// A statusline the client asked Neovim to evaluate, split into styled runs.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-pub struct Statusline {
-    pub window: u64,
-    pub runs: Vec<StatuslineRun>,
-}
-
-/// A run of statusline text sharing one style.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+/// A run of a statusline: its text, and the attribute to draw it with.
+///
+/// The attribute is the id `hl_attr_define` defined, the one a `grid_line` cell carries: the
+/// server built the strip, so the client draws what it was sent instead of resolving a
+/// highlight group to colours of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatuslineRun {
+    pub attribute: u64,
     pub text: String,
-    pub style: StatuslineStyle,
 }
 
 /// How one run of a statusline is drawn.
@@ -252,52 +253,25 @@ pub struct StatuslineStyle {
     pub strikethrough: bool,
 }
 
-/// The reply to a request for the tabs of the client's editor groups.
+/// What a tab for a buffer is drawn from, as Neovim last sent it (`buf_tab`).
 ///
-/// A tab is a buffer, and a group is a window: Neovim has no per-window buffer list, so
-/// the order is the client's and this is what resolves it against the buffers that still
-/// exist.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-pub struct Tabs {
-    /// Style of a tab that is not the one the window shows, from `TabLine`.
-    pub tab: StatuslineStyle,
-    /// Style of the tab the window shows, from `TabLineSel`.
-    pub selected: StatuslineStyle,
-    /// Style of the strip past the last tab, from `TabLineFill`.
-    pub fill: StatuslineStyle,
-    pub windows: Vec<WindowTabs>,
-}
-
-/// The tabs one window shows, oldest first.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-pub struct WindowTabs {
-    pub window: u64,
-    /// The buffer the window shows, which is the active tab.
-    pub current: u64,
-    pub tabs: Vec<BufferTab>,
-}
-
-/// One tab: a buffer, as it is named on the strip.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-pub struct BufferTab {
-    pub buffer: u64,
-    /// The name to draw, without its directory.
+/// Which buffers are on a strip, and in what order, is the client's own history: Neovim has
+/// no per-window buffer list and keeps none. What it owns is the name, whether the buffer
+/// may be a tab at all, and whether it is modified.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabLabel {
+    /// The name to draw, without its directory, or `[No Name]`.
     pub name: String,
+    /// Whether the buffer may be a tab at all: listed, with no 'buftype', and with a name
+    /// or something in it.
+    pub tab: bool,
     /// Whether the buffer has unsaved changes.
-    #[serde(default)]
     pub modified: bool,
 }
 
-/// The reply to a request for the chrome a client-owned layout has to draw.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-pub struct Statuslines {
-    /// Style of the band behind a statusline, from the `StatusLine` group.
-    pub statusline: StatuslineStyle,
-    /// Style of the vertical separator, from the `WinSeparator` group.
-    pub separator: StatuslineStyle,
-    /// The character to fill a separator column with, from `'fillchars'`.
-    pub fill: String,
-    pub windows: Vec<Statusline>,
+impl TabLabel {
+    /// Whether this says the buffer is gone: it was wiped, so its tab goes with it.
+    pub fn gone(&self) -> bool { self.name.is_empty() && !self.tab }
 }
 
 /// What a key the client took for the tab strip asks for, on the group a canvas shows.
@@ -624,9 +598,24 @@ pub enum RedrawEvent {
     /// rather than on a screen change Neovim never announces.
     Input,
     NeovideSetRedraw(bool),
-    /// The statuslines the client asked for, in reply to
-    /// [`crate::bridge::ParallelCommand::Statuslines`].
-    Statuslines(Statuslines),
+    /// The statusline of a window, as runs.
+    ///
+    /// Sent instead of drawn: the row is the client's under a client-owned layout, so the
+    /// server builds the strip and says when, and the client puts it where it puts it.
+    WinStatusline {
+        window: u64,
+        runs: Vec<StatuslineRun>,
+    },
+    /// What the separator column beside a window is drawn with.
+    ///
+    /// Both halves are window-local — `'fillchars'` and `'winhighlight'` — and neither is
+    /// announced any other way: Neovim draws no column under a client-owned layout, so the
+    /// client is told what it would have drawn it with, where it would have drawn it.
+    WinSeparator {
+        window: u64,
+        attribute: u64,
+        fill: String,
+    },
     #[cfg(target_os = "macos")]
     ScrollbarWindow {
         window: u64,
@@ -636,9 +625,6 @@ pub enum RedrawEvent {
     /// A drag on one of the client's own separator strips. Not a server event: separators
     /// belong to the client, so they are what moves the boundary they draw.
     GutterDrag(GutterDrag),
-    /// The tabs of the client's editor groups, in reply to
-    /// [`crate::bridge::ParallelCommand::Tabs`].
-    Tabs(Tabs),
     /// A tab held and dragged off its strip. Not a server event: the strip and the tabs on
     /// it belong to the client, so what is carried is drawn by the client too.
     TabDrag(TabDrag),
@@ -654,19 +640,34 @@ pub enum RedrawEvent {
         from: u64,
         to: Option<(u64, u64)>,
     },
-    /// A window entered a buffer, reported by the Lua the client installs when it owns the
-    /// layout, rather than read off the tabs reply.
+    /// Window `window` now shows `buffer`, from `win_buffer`.
     ///
-    /// A tab is a buffer the window has shown, and the reply is on a throttle: a buffer that
-    /// comes and goes between two refreshes would never become a tab at all, which is what a
-    /// `:bnext` typed twice in a row looks like. Every entry is reported here as it happens.
-    TabEntered {
+    /// A tab is a buffer the window has shown, and Neovim has no such list: this is what
+    /// makes a buffer a tab of that group, in the order the window went through them. The
+    /// name, the mark and whether the buffer may be a tab at all come from `buf_tab`.
+    WinBuffer {
         window: u64,
         buffer: u64,
-        /// The name the tab is drawn with, `[No Name]` for a buffer without a file.
-        name: String,
-        /// Whether the buffer has unsaved changes, which the tab marks with a `+`.
-        modified: bool,
+    },
+    /// The colours a tab strip is drawn with, from `tabline`.
+    ///
+    /// Each is the id of a highlight attribute the client was sent with `hl_attr_define`,
+    /// so the strip is drawn without resolving `TabLine`, `TabLineSel` or `TabLineFill`.
+    Tabline {
+        /// A tab that is not the one its window shows.
+        tab: u64,
+        /// The tab its window shows.
+        selected: u64,
+        /// The rest of the strip.
+        fill: u64,
+    },
+    /// What a tab for `buffer` is drawn from, from `buf_tab`.
+    ///
+    /// Sent when any of it changes, so nothing has to ask. A label [gone](TabLabel::gone)
+    /// means the buffer was wiped and its tab goes with it.
+    BufTab {
+        buffer: u64,
+        label: TabLabel,
     },
     /// A key the client took for the tab strip, to be run against the group on `canvas`.
     TabCommand {
@@ -1187,6 +1188,70 @@ fn parse_win_layout_reset(arguments: Vec<Value>) -> Result<RedrawEvent> {
     }))
 }
 
+fn parse_tabpage_close(arguments: Vec<Value>) -> Result<RedrawEvent> {
+    let [tabpage] = extract_values(arguments)?;
+    Ok(RedrawEvent::WindowLayout(WindowLayoutRequest::TabpageClose {
+        tabpage: parse_handle_u64(tabpage)?,
+    }))
+}
+
+fn parse_win_statusline(arguments: Vec<Value>) -> Result<RedrawEvent> {
+    let [window, runs] = extract_values(arguments)?;
+    let runs = parse_array(runs)?
+        .into_iter()
+        .map(|run| {
+            // A run is `[attr, text, group]`. The group is the highlight id the text was
+            // drawn in, which nothing needs: the attribute already says how to draw it.
+            let [attribute, text] = extract_values(parse_array(run)?)?;
+            Ok(StatuslineRun { attribute: parse_u64(attribute)?, text: parse_string(text)? })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok(RedrawEvent::WinStatusline { window: parse_handle_u64(window)?, runs })
+}
+
+fn parse_win_separator(arguments: Vec<Value>) -> Result<RedrawEvent> {
+    let [window, attribute, fill] = extract_values(arguments)?;
+
+    Ok(RedrawEvent::WinSeparator {
+        window: parse_handle_u64(window)?,
+        attribute: parse_u64(attribute)?,
+        fill: parse_string(fill)?,
+    })
+}
+
+fn parse_win_buffer(arguments: Vec<Value>) -> Result<RedrawEvent> {
+    let [window, buffer] = extract_values(arguments)?;
+
+    Ok(RedrawEvent::WinBuffer {
+        window: parse_handle_u64(window)?,
+        buffer: parse_handle_u64(buffer)?,
+    })
+}
+
+fn parse_tabline(arguments: Vec<Value>) -> Result<RedrawEvent> {
+    let [tab, selected, fill] = extract_values(arguments)?;
+
+    Ok(RedrawEvent::Tabline {
+        tab: parse_u64(tab)?,
+        selected: parse_u64(selected)?,
+        fill: parse_u64(fill)?,
+    })
+}
+
+fn parse_buf_tab(arguments: Vec<Value>) -> Result<RedrawEvent> {
+    let [buffer, name, tab, modified] = extract_values(arguments)?;
+
+    Ok(RedrawEvent::BufTab {
+        buffer: parse_handle_u64(buffer)?,
+        label: TabLabel {
+            name: parse_string(name)?,
+            tab: parse_bool(tab)?,
+            modified: parse_bool(modified)?,
+        },
+    })
+}
+
 fn parse_win_pos(win_pos_arguments: Vec<Value>) -> Result<RedrawEvent> {
     let [grid, window, start_row, start_column, width, height] = extract_values(win_pos_arguments)?;
 
@@ -1470,6 +1535,12 @@ pub fn parse_redraw_event(event_value: Value) -> Result<Vec<RedrawEvent>> {
             "win_rotate" => Some(parse_win_rotate(event_parameters)),
             "win_move_cursor" => Some(parse_win_move_cursor(event_parameters)),
             "win_layout_reset" => Some(parse_win_layout_reset(event_parameters)),
+            "tabpage_close" => Some(parse_tabpage_close(event_parameters)),
+            "win_statusline" => Some(parse_win_statusline(event_parameters)),
+            "win_separator" => Some(parse_win_separator(event_parameters)),
+            "win_buffer" => Some(parse_win_buffer(event_parameters)),
+            "tabline" => Some(parse_tabline(event_parameters)),
+            "buf_tab" => Some(parse_buf_tab(event_parameters)),
             "win_viewport" => Some(parse_win_viewport(event_parameters)),
             "win_viewport_margins" => Some(parse_win_viewport_margins(event_parameters)),
             "cmdline_show" => Some(parse_cmdline_show(event_parameters)),
@@ -1545,6 +1616,8 @@ mod tests {
 
     use super::MessageKind;
     use super::RedrawEvent;
+    use super::StatuslineRun;
+    use super::TabLabel;
     use super::WindowLayoutRequest;
     use super::parse_msg_show;
     use super::parse_redraw_event;
@@ -1613,6 +1686,92 @@ mod tests {
         assert!(matches!(
             layout_event("win_layout_reset", vec![Value::from(2)]).as_slice(),
             [RedrawEvent::WindowLayout(WindowLayoutRequest::LayoutReset { tabpage: 2 })]
+        ));
+
+        assert!(matches!(
+            layout_event("tabpage_close", vec![Value::from(2)]).as_slice(),
+            [RedrawEvent::WindowLayout(WindowLayoutRequest::TabpageClose { tabpage: 2 })]
+        ));
+    }
+
+    #[test]
+    fn parses_what_a_separator_column_is_drawn_with() {
+        assert!(matches!(
+            layout_event(
+                "win_separator",
+                vec![Value::from(1001), Value::from(7), Value::from("\u{2551}")]
+            )
+            .as_slice(),
+            [RedrawEvent::WinSeparator { window: 1001, attribute: 7, fill }]
+                if fill == "\u{2551}"
+        ));
+    }
+
+    #[test]
+    fn parses_which_buffer_a_window_shows() {
+        assert!(matches!(
+            layout_event("win_buffer", vec![Value::from(1001), Value::from(3)]).as_slice(),
+            [RedrawEvent::WinBuffer { window: 1001, buffer: 3 }]
+        ));
+    }
+
+    #[test]
+    fn parses_the_colours_a_tab_strip_is_drawn_with() {
+        assert!(matches!(
+            layout_event("tabline", vec![Value::from(4), Value::from(5), Value::from(6)])
+                .as_slice(),
+            [RedrawEvent::Tabline { tab: 4, selected: 5, fill: 6 }]
+        ));
+    }
+
+    #[test]
+    fn parses_what_a_tab_is_drawn_from() {
+        assert!(matches!(
+            layout_event(
+                "buf_tab",
+                vec![Value::from(1002), Value::from("main.py"), Value::from(true), Value::from(true)]
+            )
+            .as_slice(),
+            [RedrawEvent::BufTab { buffer: 1002, label }]
+                if label == &TabLabel {
+                    name: "main.py".to_string(),
+                    tab: true,
+                    modified: true,
+                }
+        ));
+    }
+
+    #[test]
+    fn a_buffer_with_no_name_and_no_tab_is_gone() {
+        // A wiped buffer is announced once, with nothing to draw, because it is not in the
+        // buffer list any more and nothing else would take its tab off the strip.
+        assert!(matches!(
+            layout_event(
+                "buf_tab",
+                vec![Value::from(1002), Value::from(""), Value::from(false), Value::from(false)]
+            )
+            .as_slice(),
+            [RedrawEvent::BufTab { label, .. }] if label.gone()
+        ));
+        // An unnamed buffer with something in it is a tab, and not a gone one.
+        assert!(!TabLabel { name: "[No Name]".to_string(), tab: true, modified: false }.gone());
+    }
+
+    #[test]
+    fn parses_a_statusline_as_attributed_runs() {
+        // `[attr, text, group]` per run, as `win_redr_stl_expr` builds them: the group is
+        // the highlight id the text was drawn in, which the attribute already covers.
+        let runs = Value::Array(vec![
+            Value::Array(vec![Value::from(9), Value::from("[Scratch] "), Value::from(34)]),
+            Value::Array(vec![Value::from(12), Value::from("1,1"), Value::from(0)]),
+        ]);
+
+        assert!(matches!(
+            layout_event("win_statusline", vec![Value::from(1001), runs]).as_slice(),
+            [RedrawEvent::WinStatusline { window: 1001, runs }] if runs == &[
+                StatuslineRun { attribute: 9, text: "[Scratch] ".to_string() },
+                StatuslineRun { attribute: 12, text: "1,1".to_string() },
+            ]
         ));
     }
 

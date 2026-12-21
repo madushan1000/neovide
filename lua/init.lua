@@ -50,41 +50,6 @@ local function rpcnotify(method, ...)
     vim.rpcnotify(vim.g.neovide_channel_id, method, ...)
 end
 
--- A tab is a buffer this window has shown, and the strip is refreshed on a throttle from the
--- client. A buffer that comes and goes between two refreshes would never become a tab, so
--- every buffer a window enters is reported as it happens.
---
--- Only a buffer that can be a tab is reported: a directory listing, a terminal or a `:help`
--- page is not something to come back to, and `lua/tabs.lua` drops them anyway, so reporting
--- one would only put a tab on the strip for the reply to take away. The same rule is
--- written out in both files because they are loaded as separate chunks.
-if args.layout_owned then
-    local tabs_group = vim.api.nvim_create_augroup("NeovideTabs", { clear = true })
-
-    local function is_file_buffer(buffer)
-        if vim.bo[buffer].buftype ~= "" then
-            return false
-        end
-        return vim.api.nvim_buf_get_name(buffer) ~= "" or vim.bo[buffer].modified
-    end
-
-    vim.api.nvim_create_autocmd({ "BufEnter" }, {
-        group = tabs_group,
-        callback = function(ev)
-            if not is_file_buffer(ev.buf) then
-                return
-            end
-            local name = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(ev.buf), ":t")
-            if name == "" then
-                name = "[No Name]"
-            end
-            local loaded = vim.api.nvim_buf_is_loaded(ev.buf)
-            local modified = loaded and vim.bo[ev.buf].modified or false
-            pcall(rpcnotify, "neovide.tab_entered", vim.api.nvim_get_current_win(), ev.buf, name, modified)
-        end,
-    })
-end
-
 local function rpcrequest(method, ...)
     return vim.rpcrequest(vim.g.neovide_channel_id, method, ...)
 end

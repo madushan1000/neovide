@@ -66,7 +66,6 @@ use self::fonts::font_options::FontOptions;
 use crate::WindowSettings;
 use crate::bridge::EditorMode;
 use crate::bridge::StartupMessage;
-use crate::bridge::unpack_color;
 use crate::cmd_line::CmdLineSettings;
 use crate::editor::Cursor;
 #[cfg(target_os = "macos")]
@@ -297,8 +296,8 @@ impl Renderer {
     pub fn tab_drag_icon(
         &mut self,
         title: &str,
-        foreground: Option<u32>,
-        background: Option<u32>,
+        foreground: Option<Color4f>,
+        background: Option<Color4f>,
     ) -> Option<(PixelSize<u32>, Vec<u8>)> {
         let cell = self.grid_renderer.shaper.font_base_dimensions();
         let columns = title.chars().count().max(1) as f32;
@@ -306,10 +305,8 @@ impl Renderer {
         let height = cell.height.ceil().max(1.) as i32;
 
         let colors = &self.grid_renderer.default_style.colors;
-        let background =
-            background.map(|packed| unpack_color(packed as u64)).or(colors.background)?.to_color();
-        let foreground =
-            foreground.map(|packed| unpack_color(packed as u64)).or(colors.foreground)?.to_color();
+        let background = background.or(colors.background)?.to_color();
+        let foreground = foreground.or(colors.foreground)?.to_color();
 
         let mut surface = surfaces::raster_n32_premul((width, height))?;
         let canvas = surface.canvas();

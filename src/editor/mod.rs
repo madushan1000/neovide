@@ -15,8 +15,6 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
-use std::time::Instant;
 
 use cmdline::Cmdline;
 pub use cursor::Cursor;
@@ -56,7 +54,6 @@ pub use window::*;
 use winit::event_loop::EventLoopProxy;
 use winit::window::Theme;
 
-use crate::bridge::BufferTab;
 use crate::bridge::EditorMode;
 use crate::bridge::GridLineCell;
 use crate::bridge::GuiOption;
@@ -73,9 +70,9 @@ use crate::bridge::StatuslineStyle;
 use crate::bridge::StyledContent;
 use crate::bridge::TabCommand;
 use crate::bridge::TabDrag;
+use crate::bridge::TabLabel;
 use crate::bridge::WindowAnchor;
 use crate::bridge::WindowLayoutRequest;
-use crate::bridge::WindowTabs;
 use crate::bridge::get_active_handler;
 use crate::bridge::send_ui;
 use crate::bridge::unpack_color;
@@ -191,6 +188,8 @@ struct TabPill {
     /// The tab's own text, which the pill is drawn of. The image the compositor carries
     /// past the edge of the canvas is drawn of it too.
     title: String,
+    /// The buffer the tab shows: the tab itself, for a drop to name it by.
+    buffer: u64,
     /// Whether the window layer was asked to carry the tab already: the compositor draws it
     /// from then on, wherever the pointer goes.
     offered: bool,
@@ -391,17 +390,25 @@ struct TabRun {
 /// on screen is a thing users do, and switching to it first to close it is a step nobody
 /// wants. A group's last tab closes the group rather than being refused, so the glyph means
 /// something on every tab there is.
-fn tab_text(tab: &BufferTab) -> String {
-    let mark = if tab.modified { " +" } else { "" };
-    format!(" {}{mark} \u{d7} ", tab.name)
+fn tab_text(label: Option<&TabLabel>) -> String {
+    // A buffer whose label has not arrived yet is still a tab: the strip says so, and the
+    // name it has not been given is the one it has not got.
+    let Some(label) = label else {
+        return " [No Name] \u{d7} ".to_string();
+    };
+    let mark = if label.modified { " +" } else { "" };
+    format!(" {}{mark} \u{d7} ", label.name)
 }
 
 /// Where the close glyph of [`tab_text`] starts, counted from the tab's first cell.
-fn tab_close_start(tab: &BufferTab) -> u64 {
+fn tab_close_start(label: Option<&TabLabel>) -> u64 {
     // The leading space, the name, the space in front of the glyph, and the modified mark
     // when there is one.
-    let mut column = 2 + tab.name.chars().count() as u64;
-    if tab.modified {
+    let Some(label) = label else {
+        return 2 + "[No Name]".len() as u64;
+    };
+    let mut column = 2 + label.name.chars().count() as u64;
+    if label.modified {
         column += 2;
     }
     column
@@ -423,12 +430,28 @@ fn drop_index(list: &[u64], runs: &[TabRun], column: u64, moving: u64) -> usize 
     if column < (run.start + run.end) / 2 { position } else { position + 1 }
 }
 
-/// How often `Flush` may ask for fresh statuslines.
+/// The longest a tab strip may go without its tabs being asked about.
 ///
-/// The statusline is drawn here, so Neovim never redraws it and never says it changed.
-/// Refreshing on flush, throttled, is what keeps the ruler and mode indicator current
-/// until there is a real dirty signal.
-const STATUSLINE_REFRESH: Duration = Duration::from_millis(100);
+/// What a separator column is drawn with.
+///
+/// Both halves come from Neovim's `win_separator`, per window: the character is
+/// `'fillchars'` `vert` and the attribute is the window's `WinSeparator`, so neither is
+/// resolved here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Separator {
+    attribute: u64,
+    fill: String,
+}
+
+/// The separator columns of a window Neovim has not described yet.
+///
+/// A window is described at its first redraw, which can come after the client has already
+/// placed it and drawn a boundary beside it. The fallbacks are what a session draws with
+/// before any description arrives: `'fillchars'`'s default `vert` and Neovim's default
+/// attribute, which is a cell with no style of its own.
+impl Default for Separator {
+    fn default() -> Self { Separator { attribute: 0, fill: "│".to_string() } }
+}
 
 /// Turns the colours Neovim reported into the style the renderer draws with.
 fn style_from(statusline: StatuslineStyle) -> Style {
@@ -452,14 +475,6 @@ pub(crate) const DEFAULT_CANVAS: u64 = 0;
 
 /// The tabpage a session starts on. Neovim's handles start at one.
 const FIRST_TABPAGE: u64 = 1;
-
-/// How many tabpages this client keeps the shape of after leaving them.
-///
-/// A tabpage that is closed never says so, so its trees would stay in the map for the life
-/// of the session; the oldest are dropped past this. Returning to one of those still puts
-/// its windows back on their canvases — the grid mappings say which — but rebuilds each
-/// canvas as a row.
-const SAVED_TABPAGES: usize = 8;
 
 /// A tiling area the client owns.
 ///
@@ -502,7 +517,7 @@ pub enum EditorCommand {
     /// `at` is where the tab was let go, in cells of `canvas`. A canvas can hold several
     /// panes, so the point is what picks the one that takes the tab; without it the group
     /// Neovim's cursor is in is the one.
-    MoveTabToCanvas { window: u64, column: u64, canvas: u64, at: Option<(f32, f32)> },
+    MoveTabToCanvas { window: u64, buffer: u64, canvas: u64, at: Option<(f32, f32)> },
     /// A tab a drag carries is over `canvas`, at `at` in cells.
     ///
     /// The pane it is over is the pane it would land in, and a drag over another OS window
@@ -511,12 +526,12 @@ pub enum EditorCommand {
     ShowTabDrop { canvas: u64, at: (f32, f32) },
     /// The drag that was over `canvas` left it, or was let go of: take the outline down.
     HideTabDrop,
-    /// Opens an OS window of its own for the tab picked at `column` of `window`'s strip.
+    /// Opens an OS window of its own for the tab showing `buffer` in `window`'s strip.
     ///
     /// A canvas gains windows by taking them from another one, and a tab's buffer needs a
     /// window of its own, so this is a split: the server makes the window, and the client
     /// puts it straight onto the new canvas instead of beside its source.
-    TearOffTab { window: u64, column: u64, canvas: u64 },
+    TearOffTab { window: u64, buffer: u64, canvas: u64 },
     /// Every window on `from` moves to `into`, and `from` stops existing.
     MergeCanvas { from: u64, into: u64 },
     /// The OS window showing `canvas` got the focus, so a window on it should be current.
@@ -590,12 +605,12 @@ pub struct Editor {
     ext_windows: bool,
     /// Sizes already reported to Neovim, so an unchanged rectangle is not re-sent.
     reported_sizes: HashMap<u64, Size>,
-    /// Style of the band behind a statusline, from the `StatusLine` group.
-    statusline_band: StatuslineStyle,
-    /// Style of a separator column, from the `WinSeparator` group.
-    separator_style: StatuslineStyle,
-    /// The character a separator column is filled with.
-    separator_fill: String,
+    /// What a separator column is drawn with, per window.
+    ///
+    /// Both halves are the window's — `'fillchars'` and `'winhighlight'` — and a column
+    /// belongs to the window on its left, so the boundary a canvas draws takes the
+    /// appearance of the window the layout puts there.
+    separators: HashMap<u64, Separator>,
     /// How many separator strips are currently drawn, per canvas.
     separator_strips: HashMap<u64, usize>,
     /// Strips whose cells were painted blank in the last batch, with the canvas each was
@@ -612,23 +627,23 @@ pub struct Editor {
     gutter_drag: Option<GutterDragState>,
     /// The pill a tab dragged off its strip is carried in.
     tab_pill: Option<TabPill>,
-    /// Style ids this client handed out, so the same colours reuse one id.
-    chrome_styles: HashMap<StatuslineStyle, u64>,
+    /// The next id this client mints for a style of its own.
+    ///
+    /// Neovim's attribute ids come from `hl_attr_define`; a style this client composes — a
+    /// message band, a caret — is registered under an id that cannot collide with one.
     next_chrome_style: u64,
-    /// Statusline runs per window, as Neovim last evaluated them.
+    /// Statusline runs per window, as Neovim last sent them.
     statuslines: HashMap<u64, Vec<StatuslineRun>>,
     /// Windows whose statusline strip is currently drawn.
     statusline_strips: HashSet<u64>,
-    /// When the statuslines were last asked for, so `Flush` cannot flood Neovim.
-    statuslines_requested: Option<Instant>,
     /// The buffers each window has shown, oldest first: the tab order of that group.
     ///
     /// Neovim has no per-window buffer list — a window holds one buffer — so which buffers
-    /// a group has open is the client's to remember. The reply from the tab request prunes
-    /// it of buffers that are gone and adds the one the window shows now.
+    /// a group has open, and in what order, is the client's to remember. What a tab is
+    /// called, and whether it may be one, is Neovim's, and arrives as a [`TabLabel`].
     tabs: HashMap<u64, Vec<u64>>,
-    /// The tabs each window draws, as the last reply resolved them.
-    tab_windows: HashMap<u64, WindowTabs>,
+    /// What each buffer's tab is drawn from, as Neovim last sent it.
+    tab_labels: HashMap<u64, TabLabel>,
     /// Windows a torn-off tab is being split from, with the canvas the new window belongs
     /// on and the window it will be.
     ///
@@ -644,29 +659,25 @@ pub struct Editor {
     /// The buffer each window last reported, so a buffer that becomes current can be told
     /// from one that has not stopped being current.
     tab_current: HashMap<u64, u64>,
-    /// Buffers closed from a group's strip, per window.
-    ///
-    /// Closing a tab is the client's own: the buffer stays open, it just leaves this group,
-    /// and the reply that resolves the list still names it until the client stops asking
-    /// for it. The set is what keeps it off the strip, and it is dropped for a buffer the
-    /// window shows again, which is how reopening it puts the tab back.
-    closed_tabs: HashMap<u64, HashSet<u64>>,
     /// The cells each drawn tab covers, so a click can be mapped back to its buffer.
     tab_runs: HashMap<u64, Vec<TabRun>>,
     /// Windows whose tab strip is currently drawn.
     tab_strips: HashSet<u64>,
-    /// When the tabs were last asked for, so `Flush` cannot flood Neovim.
-    tabs_requested: Option<Instant>,
-    /// Style of a tab that is not the one its window shows, from `TabLine`.
-    tab_style: StatuslineStyle,
-    /// Style of the tab its window shows, from `TabLineSel`.
-    tab_selected_style: StatuslineStyle,
-    /// Style of the strip past the last tab, from `TabLineFill`.
-    tab_fill_style: StatuslineStyle,
-    /// Rectangles as of the last `apply_layout`, so a redraw that changes none of them
-    /// stays quiet in the trace log. `win_pos` arrives for every window on every redraw
-    /// and each one re-applies the tree.
-    applied_rects: Option<HashMap<u64, GridRect<u64>>>,
+    /// The attribute a tab that is not the one its window shows is drawn in, from
+    /// `tabline`: `TabLine` over `TabLineFill`, combined by Neovim.
+    tab_style: u64,
+    /// The attribute the tab its window shows is drawn in, from `tabline`.
+    tab_selected_style: u64,
+    /// The attribute the strip past the last tab is drawn in, from `tabline`.
+    tab_fill_style: u64,
+    /// Rectangles as of each canvas's last `apply_canvas`, so a redraw that changes none
+    /// of them stays quiet in the trace log. `win_pos` arrives for every window on every
+    /// redraw and each one re-applies the tree.
+    ///
+    /// Per canvas: one map shared by all of them compared canvas B's rects against canvas
+    /// A's last ones, and the `apply_layout` trace the notes here read would then miss a
+    /// real change.
+    applied_rects: HashMap<u64, HashMap<u64, GridRect<u64>>>,
     /// The windows each canvas drew, in tree order, as of the last `apply_canvas`.
     ///
     /// The rects alone are not enough to see an order change: `:wincmd x` swaps two
@@ -683,12 +694,6 @@ pub struct Editor {
     /// A tree is only put back when the window asking for that canvas is in it; one that
     /// holds another tabpage's windows is dropped rather than shown for a frame.
     saved_trees: HashMap<u64, HashMap<u64, Node>>,
-    /// The tabpages `saved_trees` holds, oldest first.
-    ///
-    /// A tabpage that is closed never says so, and nothing would take its trees out of the
-    /// map; the oldest are forgotten past [`SAVED_TABPAGES`], which is a bound on forgotten
-    /// tabpages rather than on how many can be switched between.
-    saved_order: Vec<u64>,
     /// The tabpage whose windows are on screen: the handle the last reset named.
     showing_tabpage: u64,
     /// The windows Neovim says it is tiling, and the grid each one draws into.
@@ -744,7 +749,7 @@ pub struct Editor {
     #[cfg(target_os = "macos")]
     match_paren_highlight_ids: HashSet<u64>,
     #[cfg(target_os = "macos")]
-    last_match_paren_flash: Option<(u64, u64, u64, Instant)>,
+    last_match_paren_flash: Option<(u64, u64, u64, std::time::Instant)>,
     #[cfg(target_os = "macos")]
     match_paren_cache: HashMap<u64, HashMap<(u64, u64), Option<String>>>,
     #[cfg(target_os = "macos")]
@@ -786,36 +791,29 @@ impl Editor {
             canvas_titles: HashMap::new(),
             ext_windows,
             reported_sizes: HashMap::new(),
-            statusline_band: StatuslineStyle::default(),
-            separator_style: StatuslineStyle::default(),
-            separator_fill: "│".to_string(),
+            separators: HashMap::new(),
             separator_strips: HashMap::new(),
             chrome_closing: Vec::new(),
             windows_closing: Vec::new(),
             gutter_drag: None,
             tab_pill: None,
-            chrome_styles: HashMap::new(),
             next_chrome_style: 0,
             statuslines: HashMap::new(),
             statusline_strips: HashSet::new(),
-            statuslines_requested: None,
             tabs: HashMap::new(),
-            tab_windows: HashMap::new(),
+            tab_labels: HashMap::new(),
             tab_current: HashMap::new(),
-            closed_tabs: HashMap::new(),
             tearing_off: HashMap::new(),
             torn_off: HashMap::new(),
             tab_runs: HashMap::new(),
             tab_strips: HashSet::new(),
-            tabs_requested: None,
-            tab_style: StatuslineStyle::default(),
-            tab_selected_style: StatuslineStyle::default(),
-            tab_fill_style: StatuslineStyle::default(),
-            applied_rects: None,
+            tab_style: 0,
+            tab_selected_style: 0,
+            tab_fill_style: 0,
+            applied_rects: HashMap::new(),
             applied_order: HashMap::new(),
             tab_drop_target: None,
             saved_trees: HashMap::new(),
-            saved_order: Vec::new(),
             showing_tabpage: FIRST_TABPAGE,
             server_tiled: HashMap::new(),
             cmdline: None,
@@ -977,8 +975,6 @@ impl Editor {
                 tracy_named_frame!("neovim draw command flush");
                 self.send_cursor_info();
                 self.advance_startup_capture_on_flush();
-                self.refresh_statuslines();
-                self.refresh_tabs();
                 // A frame is the first moment the tree and the server can be expected to
                 // agree: `win_pos` and the layout request that places the window travel in
                 // the same batch, in whichever order Neovim picks.
@@ -1157,7 +1153,7 @@ impl Editor {
                     self.canvas_of_grid.insert(grid, canvas);
                     self.apply_layout();
                     if placed_off.is_some() {
-                        self.redraw_all();
+                        self.redraw_window(window);
                     }
                 } else {
                     self.set_window_position(
@@ -1386,52 +1382,44 @@ impl Editor {
             RedrawEvent::Suspend => {
                 self.send_window_command(WindowCommand::Minimize);
             }
-            RedrawEvent::Tabs(tabs) => {
-                self.tab_style = tabs.tab;
-                self.tab_selected_style = tabs.selected;
-                self.tab_fill_style = tabs.fill;
-                self.tab_windows =
-                    tabs.windows.into_iter().map(|window| (window.window, window)).collect();
-                // The resolved list is the group's tab order from now on: buffers the server
-                // no longer has are gone, and the one the window shows is on it. A closed tab
-                // stays off until its window shows the buffer again.
-                let resolved: Vec<(u64, Vec<u64>, u64)> = self
-                    .tab_windows
-                    .values()
-                    .map(|tabs| {
-                        (
-                            tabs.window,
-                            tabs.tabs.iter().map(|tab| tab.buffer).collect(),
-                            tabs.current,
-                        )
-                    })
-                    .collect();
-                for (window, buffers, current) in resolved {
-                    // A switch the client asked for is not a reason to reopen a tab: the reply
-                    // can still name the closed buffer until that switch lands. Only a window
-                    // that *changes* to the buffer brings its tab back, which is `:b other`.
-                    let previous = self.tab_current.insert(window, current);
-                    let closed = self.closed_tabs.entry(window).or_default();
-                    if previous != Some(current) {
-                        closed.remove(&current);
-                    }
-                    let kept: Vec<u64> =
-                        buffers.into_iter().filter(|b| !closed.contains(b)).collect();
-                    if kept.is_empty() {
-                        // The group would have nothing to show, which cannot be drawn.
-                        closed.clear();
-                        continue;
-                    }
-                    self.tabs.insert(window, kept);
+            RedrawEvent::Tabline { tab, selected, fill } => {
+                if (self.tab_style, self.tab_selected_style, self.tab_fill_style)
+                    == (tab, selected, fill)
+                {
+                    return;
                 }
-                self.draw_tabs();
-                self.update_titles();
+                self.tab_style = tab;
+                self.tab_selected_style = selected;
+                self.tab_fill_style = fill;
+                self.draw_tabs_now();
+            }
+            RedrawEvent::BufTab { buffer, label } => {
+                let gone = label.gone();
+                let previous = if gone {
+                    self.tab_labels.remove(&buffer)
+                } else {
+                    self.tab_labels.insert(buffer, label)
+                };
+                if previous.as_ref() == self.tab_labels.get(&buffer) && !gone {
+                    // Nothing about this tab changed, so nothing on a strip did either.
+                    return;
+                }
+                if gone {
+                    // A wiped buffer cannot be a tab of any group, and it is not in the
+                    // buffer list any more, so no later event would take it off a strip.
+                    for tabs in self.tabs.values_mut() {
+                        tabs.retain(|held| *held != buffer);
+                    }
+                } else {
+                    self.prune_strips();
+                }
+                self.draw_tabs_now();
             }
             RedrawEvent::TabRelease { window, from, to } => {
                 self.handle_tab_release(window, from, to);
             }
-            RedrawEvent::TabEntered { window, buffer, name, modified } => {
-                self.record_tab_entered(window, buffer, name, modified);
+            RedrawEvent::WinBuffer { window, buffer } => {
+                self.record_window_buffer(window, buffer);
             }
             RedrawEvent::TabCommand { canvas, command } => {
                 self.handle_tab_command(canvas, command);
@@ -1439,16 +1427,20 @@ impl Editor {
             RedrawEvent::TornOffTab { source, window, canvas } => {
                 self.finish_tear_off(source, window, canvas);
             }
-            RedrawEvent::Statuslines(statuslines) => {
-                self.statusline_band = statuslines.statusline;
-                self.separator_style = statuslines.separator;
-                if !statuslines.fill.is_empty() {
-                    self.separator_fill = statuslines.fill;
+            RedrawEvent::WinStatusline { window, runs } => {
+                self.statuslines.insert(window, runs);
+                // Only the strip that was sent is redrawn: a statusline arrives on every
+                // cursor move and on every mode change, and the rest did not change.
+                self.draw_window_statusline(window);
+            }
+            RedrawEvent::WinSeparator { window, attribute, fill } => {
+                let previous =
+                    self.separators.insert(window, Separator { attribute, fill: fill.clone() });
+                // A column is drawn from the appearance of its left window, so a change can
+                // leave every column where it is and still change what they look like.
+                if previous != Some(Separator { attribute, fill }) {
+                    self.draw_separators();
                 }
-                for statusline in statuslines.windows {
-                    self.statuslines.insert(statusline.window, statusline.runs);
-                }
-                self.draw_statuslines();
             }
             RedrawEvent::NeovideSetRedraw(enable) => {
                 for batch in self.draw_command_batcher.set_enabled(enable) {
@@ -1492,6 +1484,14 @@ impl Editor {
             // tiled on it has no OS window to show it and nothing to repaint it. `:bd` on
             // the only buffer of a torn-off window is exactly that.
             let canvas = self.canvas_id_of(grid);
+            // A closed window's strip goes with it. Its tabs are not dropped from the
+            // buffer list — closing a tab is the client's, closing the window is not — but
+            // the group is gone, and a handle Neovim has closed never comes back.
+            let window = self.canvases.get(&canvas).and_then(|canvas| canvas.layout.window(grid));
+            if let Some(window) = window {
+                self.tabs.remove(&window);
+                self.tab_current.remove(&window);
+            }
             self.retire_tiled(grid);
             if self.remove_from_canvas(grid) {
                 self.apply_layout();
@@ -1601,7 +1601,7 @@ impl Editor {
                     self.canvas_mut(canvas).layout.adopt(win2, grid2);
                     self.canvas_of_grid.insert(grid2, canvas);
                     self.apply_layout();
-                    self.redraw_all();
+                    self.redraw_window(win2);
                     return;
                 }
                 let canvas = self.canvas_id_of_window(win1);
@@ -1658,6 +1658,7 @@ impl Editor {
                     self.saved_trees.len()
                 );
             }
+            WindowLayoutRequest::TabpageClose { tabpage } => self.forget_tabpage(tabpage),
             WindowLayoutRequest::MoveCursor { direction, count } => {
                 if let Some(edge) = Edge::from_flags(direction) {
                     self.move_focus(edge, count);
@@ -1881,7 +1882,7 @@ impl Editor {
         else {
             return;
         };
-        let style = self.style_id(self.tab_selected_style);
+        let style = self.tab_selected_style;
         let width = rect.max.x.saturating_sub(rect.min.x);
         let height = rect.max.y.saturating_sub(rect.min.y);
         if width == 0 || height == 0 {
@@ -1939,19 +1940,23 @@ impl Editor {
         })
     }
 
-    /// Keeps the trees a tabpage was laid out with, oldest tabpages forgotten first.
+    /// Keeps the trees a tabpage was laid out with, until it is announced closed.
     fn remember_trees(&mut self, tabpage: u64, trees: HashMap<u64, Node>) {
-        self.saved_order.retain(|saved| *saved != tabpage);
         if trees.is_empty() {
             self.saved_trees.remove(&tabpage);
             return;
         }
         self.saved_trees.insert(tabpage, trees);
-        self.saved_order.push(tabpage);
-        while self.saved_order.len() > SAVED_TABPAGES {
-            let oldest = self.saved_order.remove(0);
-            self.saved_trees.remove(&oldest);
-        }
+    }
+
+    /// Drops what is kept for a tabpage the server has closed.
+    ///
+    /// Nothing else says so: a closed tabpage is absent from the next reset rather than
+    /// named by it, and the trees it left would otherwise be kept for the life of the
+    /// session.
+    fn forget_tabpage(&mut self, tabpage: u64) {
+        trace!("tabpage {tabpage} closed: {} tabpages kept", self.saved_trees.len());
+        self.saved_trees.remove(&tabpage);
     }
 
     /// Puts a canvas's tree from before the reset back, if `window` belongs in it.
@@ -2109,6 +2114,7 @@ impl Editor {
             trees.remove(&canvas);
         }
         self.applied_order.remove(&canvas);
+        self.applied_rects.remove(&canvas);
         self.cmdline_drawn.remove(&canvas);
         // The strips of this canvas are drawn on it, and every one of them would stay on
         // screen otherwise: no window is left to repaint it.
@@ -2154,10 +2160,12 @@ impl Editor {
                 };
                 self.move_to_canvas(grid, canvas);
             }
-            EditorCommand::MoveTabToCanvas { window, column, canvas, at } => {
-                let Some(buffer) = self.tab_at_column(window, column) else {
+            EditorCommand::MoveTabToCanvas { window, buffer, canvas, at } => {
+                // The tab is named by the buffer it shows, so nothing here has to map a
+                // column back through what the strip was drawn with.
+                if !self.tabs.get(&window).is_some_and(|tabs| tabs.contains(&buffer)) {
                     return;
-                };
+                }
                 let list = self.tabs.get(&window).cloned().unwrap_or_default();
                 // The group that takes it is the one the tab was let go over. A canvas can
                 // hold several panes, and the pointer is what tells them apart; a drop that
@@ -2176,15 +2184,9 @@ impl Editor {
                     self.merge_only_tab(window, buffer, target, None);
                     return;
                 }
-                let next = self.leave_tab(window, buffer, &list);
-                if let Some(tabs) = self.tab_windows.get_mut(&window) {
-                    tabs.tabs.retain(|tab| tab.buffer != buffer);
-                    if let Some(next) = next {
-                        tabs.current = next;
-                    }
-                }
-                // The tab is on the other strip before the reply confirms it, so neither strip
-                // flickers back to what it showed a moment ago.
+                self.leave_tab(window, buffer, &list);
+                // The tab is on the other strip before the switch confirms it, so neither
+                // strip flickers back to what it showed a moment ago.
                 let taken = self.tabs.entry(target).or_default();
                 if !taken.contains(&buffer) {
                     taken.push(buffer);
@@ -2196,16 +2198,16 @@ impl Editor {
             }
             EditorCommand::ShowTabDrop { canvas, at } => self.show_tab_drop(canvas, at),
             EditorCommand::HideTabDrop => self.hide_tab_drop(),
-            EditorCommand::TearOffTab { window, column, canvas } => {
-                trace!("tear off window {window} column {column} canvas {canvas}");
-                let Some(buffer) = self.tab_at_column(window, column) else {
-                    // The drag named a column no tab of that strip answers for, which a press on
-                    // the empty part of the strip does. The OS window for it was opened before
-                    // this arrived, so it has to go back: nothing would ever be drawn into it.
-                    trace!("no tab at column {column} of window {window}: closing canvas {canvas}");
+            EditorCommand::TearOffTab { window, buffer, canvas } => {
+                trace!("tear off buffer {buffer} of window {window} onto canvas {canvas}");
+                if !self.tabs.get(&window).is_some_and(|tabs| tabs.contains(&buffer)) {
+                    // The tab went away between the press and the drop — closed from another
+                    // window, or by an autocmd on the way. The OS window for it was opened
+                    // before this arrived, and nothing would ever be drawn into it.
+                    trace!("buffer {buffer} is no tab of window {window}: closing canvas {canvas}");
                     self.drop_canvas(canvas);
                     return;
-                };
+                }
                 let Some(grid) = self.grid_of(window) else {
                     return;
                 };
@@ -2216,20 +2218,14 @@ impl Editor {
                     self.move_to_canvas(grid, canvas);
                     return;
                 }
-                // The tab leaves this group, so the replies in flight cannot put it back,
-                // and the group shows its neighbour while the torn-off buffer is on its way.
-                let next = self.leave_tab(window, buffer, &list);
-                if let Some(tabs) = self.tab_windows.get_mut(&window) {
-                    tabs.tabs.retain(|tab| tab.buffer != buffer);
-                    if let Some(next) = next {
-                        tabs.current = next;
-                    }
-                }
+                // The tab leaves this group, and the group shows its neighbour while the
+                // torn-off buffer is on its way to the window made for it.
+                self.leave_tab(window, buffer, &list);
                 self.draw_tabs();
                 let Some(handler) = get_active_handler() else {
                     return;
                 };
-                send_ui(ParallelCommand::TearOffTab { window, buffer, canvas }, &handler);
+                send_ui(ParallelCommand::SplitWindow { window, buffer, canvas }, &handler);
             }
             EditorCommand::MoveWindowToCanvas { window, canvas } => {
                 let Some(grid) = self.grid_of(window) else {
@@ -2317,12 +2313,10 @@ impl Editor {
         }
 
         // The strips hang off the same rectangles, so they are redrawn whenever the layout
-        // is. The text comes from the cache: asking Neovim here would be an RPC per layout
-        // pass, and every RPC can dirty the screen, which is a loop rather than a refresh
-        // (`refresh_statuslines` throttles it, from `Flush`).
+        // is. What they read comes from the cache — the order this client keeps and the
+        // labels Neovim pushed — so a layout pass asks nothing: an RPC here would be one per
+        // pass, and every RPC can dirty the screen, which is a loop rather than a redraw.
         self.reposition_floats();
-        self.refresh_statuslines();
-        self.refresh_tabs();
         self.draw_tabs();
         self.draw_statuslines();
         self.draw_footer();
@@ -2345,9 +2339,9 @@ impl Editor {
             let leaves = state.layout.leaves();
             (rects, leaves)
         };
-        if self.applied_rects.as_ref() != Some(&rects) {
+        if self.applied_rects.get(&id) != Some(&rects) {
             trace!("apply_layout canvas={id} size={canvas:?} leaves={leaves:?} rects={rects:?}");
-            self.applied_rects = Some(rects.clone());
+            self.applied_rects.insert(id, rects.clone());
         }
         let order: Vec<u64> = leaves.iter().map(|leaf| leaf.window).collect();
         if self.applied_order.get(&id) != Some(&order) {
@@ -2390,108 +2384,45 @@ impl Editor {
         }
     }
 
-    /// Asks Neovim for the statuslines of the current windows, unless they were just
-    /// asked for.
-    fn refresh_statuslines(&mut self) {
-        if !self.ext_windows {
-            return;
-        }
-        if self.statuslines_requested.is_some_and(|at| at.elapsed() < STATUSLINE_REFRESH) {
-            return;
-        }
-        self.request_statuslines();
-    }
-
-    /// Asks Neovim for the statuslines of the current windows.
-    fn request_statuslines(&mut self) {
-        if !self.ext_windows {
-            return;
-        }
-        let windows: Vec<u64> = self
-            .canvases
-            .values()
-            .flat_map(|canvas| canvas.layout.leaves().into_iter().map(|leaf| leaf.window))
-            .collect();
-        if windows.is_empty() {
-            return;
-        }
-        let Some(handler) = get_active_handler() else {
-            return;
-        };
-        self.statuslines_requested = Some(Instant::now());
-        send_ui(ParallelCommand::Statuslines { windows }, &handler);
-    }
-
-    /// Asks Neovim for the tabs of the current windows, unless they were just asked for.
+    /// Records that `window` shows `buffer`, which is what makes it a tab of that group.
     ///
-    /// A window the client has no tabs for has to be asked about immediately: the reply is
-    /// what puts a strip over it, and waiting for the throttle to lapse means waiting for a
-    /// redraw that may never come, so a window that just arrived would sit bare.
-    fn refresh_tabs(&mut self) {
-        if !self.ext_windows {
-            return;
-        }
-        let live: Vec<u64> = self
-            .canvases
-            .values()
-            .flat_map(|canvas| canvas.layout.leaves().into_iter().map(|leaf| leaf.window))
-            .collect();
-        if live.is_empty() {
-            return;
-        }
-        let unseen = live.iter().any(|window| !self.tab_windows.contains_key(window));
-        if !unseen && self.tabs_requested.is_some_and(|at| at.elapsed() < STATUSLINE_REFRESH) {
-            return;
-        }
-        self.request_tabs(live);
-    }
-
-    /// Asks Neovim to resolve the tabs of the windows in `windows`.
-    ///
-    /// The buffers each window has shown travel with the request, because the server has no
-    /// such list: it is asked which of them still exist and what they are called.
-    fn request_tabs(&mut self, windows: Vec<u64>) {
-        if !self.ext_windows {
-            return;
-        }
-        let Some(handler) = get_active_handler() else {
-            return;
-        };
-        self.tabs_requested = Some(Instant::now());
-        let groups = windows
-            .into_iter()
-            .map(|window| (window, self.tabs.get(&window).cloned().unwrap_or_default()))
-            .collect();
-        send_ui(ParallelCommand::Tabs { groups }, &handler);
-    }
-
-    /// Records that `window` entered `buffer`, which is what makes it a tab of that group.
-    ///
-    /// The tabs reply would say the same thing a refresh later, and by then a buffer that
-    /// came and went is already gone: the reply only adds the buffer the window shows *now*.
-    /// So the entry is recorded from the event, and the reply is left to prune and to name.
-    fn record_tab_entered(&mut self, window: u64, buffer: u64, name: String, modified: bool) {
+    /// A buffer the group already has is not added twice: it keeps the place it was put in.
+    /// A group that shows a buffer again after it left — `:b other` — gets its tab back at
+    /// the end, which is where a buffer comes back to.
+    fn record_window_buffer(&mut self, window: u64, buffer: u64) {
         let tabs = self.tabs.entry(window).or_default();
         if !tabs.contains(&buffer) {
             tabs.push(buffer);
         }
-        // A window that shows a buffer again reopens its tab: this is what `:b other` is.
-        self.closed_tabs.entry(window).or_default().remove(&buffer);
         self.tab_current.insert(window, buffer);
-        // The drawn strip is the reply's list, so it has to be told as well: leaving it to
-        // the next reply is what let a tab be on screen but not in the list it is moved from.
-        if let Some(drawn) = self.tab_windows.get_mut(&window) {
-            match drawn.tabs.iter_mut().find(|tab| tab.buffer == buffer) {
-                Some(tab) => {
-                    tab.name = name;
-                    tab.modified = modified;
-                }
-                None => drawn.tabs.push(BufferTab { buffer, name, modified }),
-            }
-            drawn.current = buffer;
-        }
+        self.prune_strip(window);
         self.draw_tabs_now();
         self.update_titles();
+    }
+
+    /// Takes the buffers that cannot be a tab off `window`'s strip.
+    ///
+    /// A buffer may be one when Neovim says so, and the buffer the window shows is one
+    /// whatever it is: a group with nothing left on its strip has nothing to draw.
+    fn prune_strip(&mut self, window: u64) {
+        let Some(tabs) = self.tabs.get_mut(&window) else {
+            return;
+        };
+        let current = self.tab_current.get(&window).copied();
+        tabs.retain(|buffer| {
+            Some(*buffer) == current || self.tab_labels.get(buffer).is_none_or(|label| label.tab)
+        });
+    }
+
+    /// Takes every buffer that cannot be a tab off every strip.
+    ///
+    /// What a `buf_tab` that takes a buffer off the list looks like: the buffer stays in
+    /// every group's order until the order is swept, which is what this does.
+    fn prune_strips(&mut self) {
+        let windows: Vec<u64> = self.tabs.keys().copied().collect();
+        for window in windows {
+            self.prune_strip(window);
+        }
     }
 
     /// Acts on the release that ends a press on the tab strip over `window`.
@@ -2530,7 +2461,7 @@ impl Editor {
             return;
         };
         let list = self.tabs.get(&window).cloned().unwrap_or_default();
-        let Some(current) = self.tab_windows.get(&window).map(|tabs| tabs.current) else {
+        let Some(current) = self.tab_current.get(&window).copied() else {
             return;
         };
         match command {
@@ -2559,7 +2490,7 @@ impl Editor {
 
     /// Switches `window` to `buffer`, unless it already shows it.
     fn show_tab(&mut self, window: u64, buffer: u64) {
-        if self.tab_windows.get(&window).is_some_and(|tabs| tabs.current == buffer) {
+        if self.tab_current.get(&window) == Some(&buffer) {
             return;
         }
         let Some(handler) = get_active_handler() else {
@@ -2587,46 +2518,24 @@ impl Editor {
         }
         let index = self.tab_drop_index(to, column, buffer);
         if from == to {
-            let Some(tabs) = self.tab_windows.get_mut(&from) else {
+            let Some(tabs) = self.tabs.get_mut(&from) else {
                 return;
             };
-            let Some(position) = tabs.tabs.iter().position(|tab| tab.buffer == buffer) else {
+            let Some(position) = tabs.iter().position(|held| *held == buffer) else {
                 return;
             };
-            let tab = tabs.tabs.remove(position);
-            tabs.tabs.insert(index.min(tabs.tabs.len()), tab);
-            let order: Vec<u64> = tabs.tabs.iter().map(|tab| tab.buffer).collect();
-            self.tabs.insert(from, order);
+            let held = tabs.remove(position);
+            tabs.insert(index.min(tabs.len()), held);
             self.draw_tabs_now();
             return;
         }
-        let Some(tab) = self
-            .tab_windows
-            .get(&from)
-            .and_then(|tabs| tabs.tabs.iter().find(|tab| tab.buffer == buffer))
-            .cloned()
-        else {
-            return;
-        };
         trace!("tab {buffer} moving from group {from} to {to} at {column}");
         // The source group gives the tab up the same way a close does, so it stays gone
         // there until that window shows the buffer again.
-        let next = self.leave_tab(from, buffer, &source);
-        if let Some(tabs) = self.tab_windows.get_mut(&from) {
-            tabs.tabs.retain(|held| held.buffer != buffer);
-            if let Some(next) = next {
-                tabs.current = next;
-            }
-        }
+        self.leave_tab(from, buffer, &source);
         let taken = self.tabs.entry(to).or_default();
         taken.retain(|held| *held != buffer);
         taken.insert(index.min(taken.len()), buffer);
-        if let Some(tabs) = self.tab_windows.get_mut(&to) {
-            tabs.tabs.retain(|held| held.buffer != buffer);
-            tabs.tabs.insert(index.min(tabs.tabs.len()), tab);
-            tabs.current = buffer;
-        }
-        self.closed_tabs.entry(to).or_default().remove(&buffer);
         self.draw_tabs_now();
         // The group that took the tab shows it, which is a switch the drawn strip already
         // claims: `show_tab` would see nothing to do.
@@ -2647,24 +2556,14 @@ impl Editor {
     /// canvas machinery: closing it here would merge a lone window back into another canvas,
     /// which is the opposite of merging its tab away.
     fn merge_only_tab(&mut self, from: u64, buffer: u64, to: u64, at: Option<usize>) {
-        let Some(tab) = self
-            .tab_windows
-            .get(&from)
-            .and_then(|tabs| tabs.tabs.iter().find(|tab| tab.buffer == buffer).cloned())
-        else {
+        if !self.tabs.get(&from).is_some_and(|tabs| tabs.contains(&buffer)) {
             return;
-        };
+        }
         trace!("tab {buffer} merging group {from} into {to}");
         let position = at.unwrap_or(usize::MAX);
         let taken = self.tabs.entry(to).or_default();
         taken.retain(|held| *held != buffer);
         taken.insert(position.min(taken.len()), buffer);
-        if let Some(tabs) = self.tab_windows.get_mut(&to) {
-            tabs.tabs.retain(|held| held.buffer != buffer);
-            tabs.tabs.insert(position.min(tabs.tabs.len()), tab);
-            tabs.current = buffer;
-        }
-        self.closed_tabs.entry(to).or_default().remove(&buffer);
         if let Some(handler) = get_active_handler() {
             send_ui(ParallelCommand::SetWindowBuffer { window: to, buffer }, &handler);
             send_ui(ParallelCommand::CloseWindow { window: from }, &handler);
@@ -2672,8 +2571,7 @@ impl Editor {
         // The source group's strip goes with the window: it is on its way out, and drawing
         // its tab meanwhile would put the tab on screen twice.
         self.tabs.remove(&from);
-        self.tab_windows.remove(&from);
-        self.closed_tabs.remove(&from);
+        self.tab_current.remove(&from);
         self.draw_tabs_now();
     }
 
@@ -2693,14 +2591,14 @@ impl Editor {
             .copied()
     }
 
-    /// Re-sends every cell of every grid.
+    /// Re-sends every cell of `window`'s grid, and only that one.
     ///
-    /// A torn-off window's grid was drawn while it was still on its source canvas, and a
-    /// renderer only receives the cells that changed, so the canvas that takes it would
-    /// otherwise paint the few cells that happen to change there and nothing else.
-    fn redraw_all(&self) {
+    /// A window that changes canvas was drawn by a renderer that holds none of its cells,
+    /// and a renderer only receives the cells that changed, so the canvas that takes it
+    /// would otherwise paint the few cells that happen to change there and nothing else.
+    fn redraw_window(&self, window: u64) {
         if let Some(handler) = get_active_handler() {
-            send_ui(ParallelCommand::RedrawAll, &handler);
+            send_ui(ParallelCommand::RedrawWindow { window }, &handler);
         }
     }
 
@@ -2718,7 +2616,7 @@ impl Editor {
         if let Some(grid) = self.grid_of(window) {
             self.torn_off.remove(&window);
             if self.move_to_canvas(grid, canvas) {
-                self.redraw_all();
+                self.redraw_window(window);
             }
             return;
         }
@@ -2739,20 +2637,27 @@ impl Editor {
     /// when it was the tab on screen.
     ///
     /// `list` is the order before the removal, because that is what says where the neighbour
-    /// is. The buffer is marked closed so replies still in flight cannot put the tab back;
-    /// @return the tab the group now shows, which the caller puts on the strip at once
-    fn leave_tab(&mut self, window: u64, buffer: u64, list: &[u64]) -> Option<u64> {
-        self.closed_tabs.entry(window).or_default().insert(buffer);
+    /// is. Nothing puts the tab back: only a window entering the buffer again does, which is
+    /// `:b other` and is exactly when it should come back.
+    fn leave_tab(&mut self, window: u64, buffer: u64, list: &[u64]) {
         self.tabs.entry(window).or_default().retain(|held| *held != buffer);
-        if !self.tab_windows.get(&window).is_some_and(|tabs| tabs.current == buffer) {
-            return None;
+        if self.tab_current.get(&window) != Some(&buffer) {
+            return;
         }
-        let index = list.iter().position(|held| *held == buffer)?;
-        let next = if index > 0 { list[index - 1] } else { *list.get(index + 1)? };
+        let Some(index) = list.iter().position(|held| *held == buffer) else {
+            return;
+        };
+        let Some(next) =
+            (if index > 0 { list.get(index - 1) } else { list.get(index + 1) }).copied()
+        else {
+            return;
+        };
+        // The strip shows the tab the group is switching to before the switch lands, so what
+        // is left on it does not read as a stale selection for a frame.
+        self.tab_current.insert(window, next);
         if let Some(handler) = get_active_handler() {
             send_ui(ParallelCommand::SetWindowBuffer { window, buffer: next }, &handler);
         }
-        Some(next)
     }
 
     /// Takes a buffer off a group's tab strip.
@@ -2776,18 +2681,7 @@ impl Editor {
             self.close_group(window);
             return;
         }
-        // A closed tab stays closed: the replies in flight still name it, and the list this
-        // client sends is what the server resolves, so it would come straight back.
-        let next = self.leave_tab(window, buffer, &list);
-        // What was removed is dropped from the drawn strip as well, so the tab goes at once
-        // instead of when the next reply lands, and the tab the group switched to is the one
-        // the strip shows as current while the switch travels.
-        if let Some(tabs) = self.tab_windows.get_mut(&window) {
-            tabs.tabs.retain(|tab| tab.buffer != buffer);
-            if let Some(next) = next {
-                tabs.current = next;
-            }
-        }
+        self.leave_tab(window, buffer, &list);
         self.draw_tabs_now();
     }
 
@@ -2831,12 +2725,12 @@ impl Editor {
         if !self.ext_windows || self.canvases.values().all(|canvas| canvas.size.width == 0) {
             return;
         }
-        if self.tab_windows.is_empty() {
-            // Nothing has been asked for yet, or the reply has not arrived.
+        if self.tabs.is_empty() {
+            // No window has entered a buffer yet, so no group has a tab to draw.
             return;
         }
 
-        let fill = self.style_id(self.tab_fill_style);
+        let fill = self.tab_fill_style;
         let mut drawn = HashSet::new();
         let canvases: Vec<u64> = self.canvases.keys().copied().collect();
         for id in canvases {
@@ -2849,11 +2743,6 @@ impl Editor {
             self.tab_runs.remove(&window);
         }
         self.tab_strips = drawn;
-        let live = |window: &u64| self.canvases.values().any(|canvas| canvas.layout.holds(*window));
-        self.tab_windows.retain(|window, _| live(window));
-        self.tabs.retain(|window, _| live(window));
-        self.closed_tabs.retain(|window, _| live(window));
-        self.tab_current.retain(|window, _| live(window));
     }
 
     /// Draws the tab strips of canvas `id`, adding their windows to `drawn`.
@@ -2890,30 +2779,30 @@ impl Editor {
 
         for (window, rect) in strips {
             let grid = tabline_grid(window);
-            let Some(tabs) = self.tab_windows.get(&window).cloned() else {
+            let Some(buffers) = self.tabs.get(&window) else {
                 continue;
             };
             drawn.insert(window);
 
             let width = rect.max.x - rect.min.x;
             let height = rect.max.y - rect.min.y;
-            let selected = self.style_id(self.tab_selected_style);
-            let unselected = self.style_id(self.tab_style);
+            let selected = self.tab_selected_style;
+            let unselected = self.tab_style;
+            let current = self.tab_current.get(&window).copied();
             let mut cells: Vec<GridLineCell> = Vec::new();
             let mut runs: Vec<TabRun> = Vec::new();
-            for tab in &tabs.tabs {
-                let active = tab.buffer == tabs.current;
-                let style = if active { selected } else { unselected };
+            for buffer in buffers {
+                let label = self.tab_labels.get(buffer);
+                let style = if current == Some(*buffer) { selected } else { unselected };
                 let start = cells.len() as u64;
-                let text = tab_text(tab);
-                cells.extend(text.chars().map(|character| GridLineCell {
+                cells.extend(tab_text(label).chars().map(|character| GridLineCell {
                     text: character.to_string(),
                     highlight_id: Some(style),
                     repeat: None,
                 }));
                 let end = cells.len() as u64;
-                let close = Some((start + tab_close_start(tab), end));
-                runs.push(TabRun { buffer: tab.buffer, start, end, close });
+                let close = Some((start + tab_close_start(label), end));
+                runs.push(TabRun { buffer: *buffer, start, end, close });
             }
             if cells.len() as u64 >= width {
                 cells.truncate(width as usize);
@@ -2953,25 +2842,24 @@ impl Editor {
         }
     }
 
-    /// Draws a statusline strip under every window, filling the row the tree kept for it.
+    /// Draws the statusline strip under every window, in the row the tree kept for it.
     ///
-    /// Neovim sends no statusline rows under a client-owned layout, so the text, its
-    /// highlights and the band behind it are all drawn here.
+    /// Neovim sends no statusline rows under a client-owned layout, so it sends the strip
+    /// itself: the runs, with the attribute each is drawn in. Where the strip goes is the
+    /// layout's, which is why the same runs are drawn again whenever the tree moves.
     fn draw_statuslines(&mut self) {
         if !self.ext_windows || self.canvases.values().all(|canvas| canvas.size.width == 0) {
             return;
         }
-        if self.statuslines.is_empty() {
-            // Nothing has been asked for yet, or the reply has not arrived.
-            return;
-        }
-
-        let band = self.style_id(self.statusline_band);
 
         let mut drawn = HashSet::new();
         let canvases: Vec<u64> = self.canvases.keys().copied().collect();
         for id in canvases {
-            self.draw_canvas_statuslines(id, band, &mut drawn);
+            let strips = self.statusline_strips_of(id);
+            for (window, rect, width, height) in strips {
+                self.draw_statusline_on(id, window, rect, width, height);
+                drawn.insert(window);
+            }
         }
 
         let stale: Vec<u64> = self.statusline_strips.difference(&drawn).copied().collect();
@@ -2984,71 +2872,99 @@ impl Editor {
         self.draw_separators();
     }
 
-    /// Draws the statusline strips of canvas `id`, adding their windows to `drawn`.
-    fn draw_canvas_statuslines(&mut self, id: u64, band: u64, drawn: &mut HashSet<u64>) {
-        let area_of_canvas = self.layout_canvas(id);
-        // Where each strip goes, taken before anything is drawn: the layout and the
-        // drawing state are both on the editor.
-        let strips: Vec<(u64, GridRect<u64>, u64, u64)> = {
-            let Some(canvas) = self.canvases.get(&id) else {
-                return;
-            };
-            let rects = canvas.layout.rects(area_of_canvas);
-            canvas
-                .layout
-                .leaves()
-                .into_iter()
-                .filter_map(|leaf| {
-                    let area = rects.get(&leaf.grid).copied()?;
-                    let text = canvas.layout.text_rect(area);
-                    // No row was kept: the window is too short to have a statusline.
-                    if text.max.y >= area.max.y {
-                        return None;
-                    }
-                    let width = text.max.x - text.min.x;
-                    let height = area.max.y - text.max.y;
-                    if width == 0 {
-                        return None;
-                    }
-                    let rect = GridRect::from_origin_and_size(
-                        (text.min.x, text.max.y).into(),
-                        (width, height).into(),
-                    );
-                    Some((leaf.window, rect, width, height))
-                })
-                .collect()
+    /// Draws the statusline strip of one window, wherever the layout has put it.
+    ///
+    /// What a statusline event does: Neovim sends one whenever it would have drawn the
+    /// strip, and the other windows' strips did not change.
+    fn draw_window_statusline(&mut self, window: u64) {
+        if !self.ext_windows {
+            return;
+        }
+        let canvas = self
+            .canvases
+            .iter()
+            .find_map(|(id, canvas)| canvas.layout.holds(window).then_some(*id));
+        let Some(id) = canvas else {
+            // A window the client has no pane for: a float, or one that is already closed.
+            return;
         };
+        let strip = self.statusline_strips_of(id).into_iter().find(|(strip, ..)| *strip == window);
+        let Some((window, rect, width, height)) = strip else {
+            return;
+        };
+        self.statusline_strips.insert(window);
+        self.draw_statusline_on(id, window, rect, width, height);
+    }
 
-        for (window, rect, width, height) in strips {
-            let grid = statusline_grid(window);
-            drawn.insert(window);
-
-            self.set_chrome_position(id, grid, rect);
-            let runs = self.statuslines.get(&window).cloned().unwrap_or_default();
-            let mut cells = styled_text_cells(
-                runs.iter().map(|run| (self.style_id(run.style), run.text.as_str())),
-            );
-            cells.truncate(width as usize);
-            let column = cells.len() as u64;
-            if column < width {
-                // Paint the rest of the band, so the strip reads as a bar and not as a
-                // few characters floating over the buffer background.
-                cells.push(GridLineCell {
-                    text: " ".to_string(),
-                    highlight_id: Some(band),
-                    repeat: Some(width - column),
-                });
-            }
-            if let Some(strip) = self.windows.get_mut(&grid) {
-                for row in 0..height {
-                    strip.draw_grid_line(
-                        &mut self.draw_command_batcher,
-                        row,
-                        0,
-                        cells.clone(),
-                        &self.defined_styles,
-                    );
+    /// The statusline strips of canvas `id`: the window, its rectangle, and its size.
+    fn statusline_strips_of(&self, id: u64) -> Vec<(u64, GridRect<u64>, u64, u64)> {
+        let area = self.layout_canvas(id);
+        let Some(canvas) = self.canvases.get(&id) else {
+            return Vec::new();
+        };
+        let rects = canvas.layout.rects(area);
+        canvas
+            .layout
+            .leaves()
+            .into_iter()
+            .filter_map(|leaf| {
+                let area = rects.get(&leaf.grid).copied()?;
+                let text = canvas.layout.text_rect(area);
+                // No row was kept: the window is too short to have a statusline.
+                if text.max.y >= area.max.y {
+                    return None;
                 }
+                let width = text.max.x - text.min.x;
+                let height = area.max.y - text.max.y;
+                if width == 0 {
+                    return None;
+                }
+                let rect = GridRect::from_origin_and_size(
+                    (text.min.x, text.max.y).into(),
+                    (width, height).into(),
+                );
+                Some((leaf.window, rect, width, height))
+            })
+            .collect()
+    }
+
+    /// Draws the strip of `window` at `rect` on canvas `id`.
+    fn draw_statusline_on(
+        &mut self,
+        id: u64,
+        window: u64,
+        rect: GridRect<u64>,
+        width: u64,
+        height: u64,
+    ) {
+        let grid = statusline_grid(window);
+        self.set_chrome_position(id, grid, rect);
+        let runs = self.statuslines.get(&window).cloned().unwrap_or_default();
+        let mut cells =
+            styled_text_cells(runs.iter().map(|run| (run.attribute, run.text.as_str())));
+        cells.truncate(width as usize);
+        let column = cells.len() as u64;
+        if column < width {
+            // Paint the rest of the band, so the strip reads as a bar and not as a few
+            // characters floating over the buffer background. The band is the attribute the
+            // last run is drawn in, which is the strip's own: every item of a 'statusline'
+            // that names no group is built with it.
+            let band = runs.last().map_or(0, |run| run.attribute);
+            cells.push(GridLineCell {
+                text: " ".to_string(),
+                highlight_id: Some(band),
+                repeat: Some(width - column),
+            });
+        }
+        if let Some(strip) = self.windows.get_mut(&grid) {
+            for row in 0..height {
+                strip.draw_grid_line(
+                    &mut self.draw_command_batcher,
+                    row,
+                    0,
+                    cells.clone(),
+                    &self.defined_styles,
+                );
             }
         }
     }
@@ -3247,7 +3163,8 @@ impl Editor {
     /// A canvas with nothing on it yet has no name to give, and falls back to the session's.
     fn canvas_title(&self, id: u64) -> Option<String> {
         let window = self.canvases.get(&id)?.layout.focus_target()?;
-        group_title(self.tab_windows.get(&window)?, self.tab_current.get(&window).copied())
+        let buffer = self.tab_current.get(&window)?;
+        self.tab_labels.get(buffer).map(group_title)
     }
 
     /// Takes the message band away, because the user has moved on.
@@ -3472,12 +3389,8 @@ impl Editor {
                             .find(|run| run.start <= column && column < run.end)
                             .map(|run| (run.start, run.buffer))
                     })
-                    .and_then(|(start, buffer)| {
-                        let tabs = self.tab_windows.get(&window)?;
-                        let tab = tabs.tabs.iter().find(|tab| tab.buffer == buffer)?;
-                        Some((start, tab_text(tab)))
-                    });
-                let Some((start, title)) = picked else {
+                    .map(|(start, buffer)| (start, buffer, tab_text(self.tab_labels.get(&buffer))));
+                let Some((start, buffer, title)) = picked else {
                     return;
                 };
 
@@ -3488,7 +3401,7 @@ impl Editor {
                     .is_some_and(|state| state.layout.leaves().len() <= 1);
                 let may_tear_off = !(last_of_group && alone_on_canvas);
 
-                let style = self.style_id(self.tab_selected_style);
+                let style = self.tab_selected_style;
                 let mut cells: Vec<GridLineCell> = vec![TabPill::cell(" ", style)];
                 cells.extend(
                     title.chars().map(|character| TabPill::cell(character.to_string(), style)),
@@ -3508,6 +3421,7 @@ impl Editor {
                     at: (at.x as f64, at.y as f64),
                     width,
                     title,
+                    buffer,
                     offered: false,
                     may_tear_off,
                 });
@@ -3584,13 +3498,17 @@ impl Editor {
     /// draw it on. The image the compositor carries is drawn there instead: the tab's own
     /// title, in the colours the strip draws the selected tab in.
     fn offer_tab_drag(&self, canvas: u64, title: String) {
-        let style = self.tab_selected_style;
+        let Some(pill) = self.tab_pill.as_ref() else {
+            return;
+        };
+        let (foreground, background) = self.attr_colors(self.tab_selected_style);
         let payload = EventPayload::for_canvas(
             UserEvent::StartTabDrag {
                 title,
-                foreground: style.fg,
-                background: style.bg,
-                may_tear_off: self.tab_pill.as_ref().is_some_and(|pill| pill.may_tear_off),
+                foreground,
+                background,
+                buffer: pill.buffer,
+                may_tear_off: pill.may_tear_off,
             },
             canvas,
         );
@@ -3632,27 +3550,36 @@ impl Editor {
         for id in canvases {
             self.draw_canvas_separators(id);
         }
+        // A window that is gone from every canvas takes its appearance with it: the next one
+        // to use that handle is told about itself before it is drawn.
+        self.separators
+            .retain(|window, _| self.canvases.values().any(|canvas| canvas.layout.holds(*window)));
     }
 
     /// Draws the separators between the panes of canvas `id`.
     fn draw_canvas_separators(&mut self, id: u64) {
         let area = self.layout_canvas(id);
-        let separators = self
-            .canvases
-            .get(&id)
-            .map(|canvas| canvas.layout.separator_rects(area))
-            .unwrap_or_default();
-        let style = self.style_id(self.separator_style);
+        let separators: Vec<(GridRect<u64>, Separator)> = {
+            let Some(canvas) = self.canvases.get(&id) else {
+                return;
+            };
+            let gutters = canvas.layout.gutters(area);
+            gutters
+                .into_iter()
+                .filter(|gutter| gutter.axis == Axis::Columns)
+                .map(|gutter| (gutter.rect, self.separator_for(gutter.owner)))
+                .collect()
+        };
 
-        for (index, rect) in separators.iter().enumerate() {
+        for (index, (rect, separator)) in separators.iter().enumerate() {
             let grid = separator_grid(id, index);
             self.set_chrome_position(id, grid, *rect);
             let height = rect.max.y - rect.min.y;
             let width = rect.max.x - rect.min.x;
             // A separator is a column, not a line: one cell per row.
             let cell = GridLineCell {
-                text: self.separator_fill.clone(),
-                highlight_id: Some(style),
+                text: separator.fill.clone(),
+                highlight_id: Some(separator.attribute),
                 repeat: Some(width),
             };
             if let Some(strip) = self.windows.get_mut(&grid) {
@@ -3676,16 +3603,30 @@ impl Editor {
         self.separator_strips.insert(id, separators.len());
     }
 
-    /// The style id for a set of statusline colours, registering it the first time.
-    fn style_id(&mut self, style: StatuslineStyle) -> u64 {
-        if let Some(id) = self.chrome_styles.get(&style) {
-            return *id;
-        }
-        let id = CHROME_STYLE_BASE + self.next_chrome_style;
-        self.next_chrome_style += 1;
-        self.defined_styles.insert(id, Arc::new(style_from(style)));
-        self.chrome_styles.insert(style, id);
-        id
+    /// What the separator column beside `window` is drawn with.
+    ///
+    /// A window Neovim has said nothing about yet — it is told at the first redraw of the
+    /// window, which can come after the client has placed it — falls back to any appearance
+    /// that has arrived: every window of a session shares them unless the user set
+    /// `'fillchars'` or `'winhighlight'` per window.
+    fn separator_for(&self, window: Option<u64>) -> Separator {
+        window
+            .and_then(|window| self.separators.get(&window).cloned())
+            .or_else(|| self.separators.values().next().cloned())
+            .unwrap_or_default()
+    }
+
+    /// The colours attribute `id` is drawn in, over the session's defaults.
+    ///
+    /// A cell is drawn from an id; an image the compositor carries has to be told the
+    /// colours, so they are resolved here, reverse video included.
+    fn attr_colors(&self, id: u64) -> (Option<Color4f>, Option<Color4f>) {
+        let Some(style) = self.defined_styles.get(&id) else {
+            return (self.default_colors.foreground, self.default_colors.background);
+        };
+        let foreground = style.colors.foreground.or(self.default_colors.foreground);
+        let background = style.colors.background.or(self.default_colors.background);
+        if style.reverse { (background, foreground) } else { (foreground, background) }
     }
 
     /// Places a strip this client draws: it owns the grid, so it sets the size too.
@@ -4480,8 +4421,9 @@ impl Editor {
             }
         }
 
-        const MATCH_PAREN_FLASH_MIN_INTERVAL: Duration = Duration::from_millis(200);
-        let now = Instant::now();
+        const MATCH_PAREN_FLASH_MIN_INTERVAL: std::time::Duration =
+            std::time::Duration::from_millis(200);
+        let now = std::time::Instant::now();
         let match_position = (grid, row, column);
         let should_flash = !matches!(
             self.last_match_paren_flash,
@@ -4688,13 +4630,10 @@ impl Editor {
 
 /// The name a group's OS window should show: the buffer its current tab is on.
 ///
-/// `current` is the buffer the group last reported, which is ahead of the tab reply when a
-/// switch has only just happened; the reply's own current is the fallback. The name is the
-/// one the tab draws, so the window and its strip cannot disagree about which buffer that is.
-fn group_title(tabs: &WindowTabs, current: Option<u64>) -> Option<String> {
-    let buffer = current.unwrap_or(tabs.current);
-    let tab = tabs.tabs.iter().find(|tab| tab.buffer == buffer)?;
-    Some(if tab.modified { format!("{} [+]", tab.name) } else { tab.name.clone() })
+/// The name is the one the tab draws, so the window and its strip cannot disagree about
+/// which buffer that is.
+fn group_title(label: &TabLabel) -> String {
+    if label.modified { format!("{} [+]", label.name) } else { label.name.clone() }
 }
 
 /// Turns styled text into the cells a strip draws.
@@ -5130,54 +5069,39 @@ mod tests {
         );
     }
 
-    fn tab(name: &str, modified: bool) -> BufferTab {
-        BufferTab { buffer: 1, name: name.to_string(), modified }
-    }
-
-    fn group_of(entries: &[(u64, &str, bool)], current: u64) -> WindowTabs {
-        WindowTabs {
-            window: 1000,
-            current,
-            tabs: entries
-                .iter()
-                .map(|(buffer, name, modified)| BufferTab {
-                    buffer: *buffer,
-                    name: name.to_string(),
-                    modified: *modified,
-                })
-                .collect(),
-        }
+    fn label(name: &str, modified: bool) -> TabLabel {
+        TabLabel { name: name.to_string(), tab: true, modified }
     }
 
     #[test]
     fn a_window_is_named_after_the_buffer_its_own_tab_is_on() {
-        let group = group_of(&[(1, "a.txt", false), (2, "b.txt", false)], 2);
-
-        assert_eq!(Some("b.txt".to_string()), group_title(&group, None));
-        // The group reported the switch before the strip's reply caught up.
-        assert_eq!(Some("a.txt".to_string()), group_title(&group, Some(1)));
-        // A buffer the strip no longer lists leaves the session's title to name the window.
-        assert_eq!(None, group_title(&group, Some(9)));
+        assert_eq!("b.txt", group_title(&label("b.txt", false)));
     }
 
     #[test]
-    fn a_window_that_is_not_the_current_one_marks_its_unsaved_buffer() {
-        let group = group_of(&[(1, "a.txt", true)], 1);
-
-        assert_eq!(Some("a.txt [+]".to_string()), group_title(&group, None));
+    fn a_window_marks_the_unsaved_buffer_it_shows() {
+        assert_eq!("a.txt [+]", group_title(&label("a.txt", true)));
     }
 
     #[test]
     fn a_tab_is_padded_and_marks_unsaved_changes() {
-        assert_eq!(" b.txt \u{d7} ", tab_text(&tab("b.txt", false)));
-        assert_eq!(" b.txt + \u{d7} ", tab_text(&tab("b.txt", true)));
+        assert_eq!(" b.txt \u{d7} ", tab_text(Some(&label("b.txt", false))));
+        assert_eq!(" b.txt + \u{d7} ", tab_text(Some(&label("b.txt", true))));
     }
 
     #[test]
     fn every_tab_carries_a_close_glyph() {
         // A group's only tab closes the group, so the glyph is never a button that cannot
         // work, and a tab that is not on screen can be closed without switching to it first.
-        assert_eq!(" b.txt \u{d7} ", tab_text(&tab("b.txt", false)));
+        assert_eq!(" b.txt \u{d7} ", tab_text(Some(&label("b.txt", false))));
+    }
+
+    #[test]
+    fn a_tab_with_no_label_yet_still_draws() {
+        // The report of a buffer a window entered races the label Neovim sends for it, and a
+        // strip that dropped the tab until the label arrived would flicker.
+        assert_eq!(" [No Name] \u{d7} ", tab_text(None));
+        assert_eq!(2 + "[No Name]".len() as u64, tab_close_start(None));
     }
 
     fn strip_of(buffers: &[u64]) -> (Vec<u64>, Vec<TabRun>) {
@@ -5224,15 +5148,15 @@ mod tests {
     fn the_close_area_starts_where_the_glyph_is_drawn() {
         // A click is mapped through these columns, so they have to follow the drawn text.
         for modified in [false, true] {
-            let drawn = tab("b.txt", modified);
-            let text = tab_text(&drawn);
+            let drawn = label("b.txt", modified);
+            let text = tab_text(Some(&drawn));
             let glyph = text.chars().position(|character| character == '\u{d7}');
-            assert_eq!(glyph.map(|column| column as u64), Some(tab_close_start(&drawn)));
+            assert_eq!(glyph.map(|column| column as u64), Some(tab_close_start(Some(&drawn))));
         }
         // A longer name moves the glyph with it.
-        let drawn = tab("a-rather-long-name.txt", false);
-        let text = tab_text(&drawn);
+        let drawn = label("a-rather-long-name.txt", false);
+        let text = tab_text(Some(&drawn));
         let glyph = text.chars().position(|character| character == '\u{d7}');
-        assert_eq!(glyph.map(|column| column as u64), Some(tab_close_start(&drawn)));
+        assert_eq!(glyph.map(|column| column as u64), Some(tab_close_start(Some(&drawn))));
     }
 }

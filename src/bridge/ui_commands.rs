@@ -28,8 +28,6 @@ use super::NeovimHandler;
 use super::RedrawEvent;
 use super::Settings;
 use super::StartupMessage;
-use super::Statuslines;
-use super::Tabs;
 use super::set_background_if_allowed;
 use super::show_error_message;
 use super::show_error_status;
@@ -606,18 +604,12 @@ pub enum ParallelCommand {
     /// Forces a full redraw, which repopulates every view's renderer. A renderer starts
     /// empty, so a view created after startup has nothing to draw until this happens.
     RedrawAll,
-    /// Asks Neovim to evaluate the statusline of each window, and views the answer back
-    /// into the editor loop as [`RedrawEvent::Statuslines`].
-    Statuslines {
-        windows: Vec<u64>,
-    },
-    /// Asks Neovim to resolve the tabs of each editor group, given the buffers this client
-    /// has seen in each window, and sends the answer back as [`RedrawEvent::Tabs`].
+    /// Forgets what Neovim has sent for `window`, so its grid is sent again in full.
     ///
-    /// A tab is a buffer the client remembers, so the list travels with the request: the
-    /// reply is what says which of those buffers still exist and how they are named.
-    Tabs {
-        groups: Vec<(u64, Vec<u64>)>,
+    /// A window that changes canvas is drawn by a renderer that holds none of its cells
+    /// while Neovim records them as sent. Only that window's grid wants forgetting.
+    RedrawWindow {
+        window: u64,
     },
     /// Makes `buffer` the one window `window` shows: a click on one of the client's tabs.
     SetWindowBuffer {
@@ -629,10 +621,15 @@ pub enum ParallelCommand {
     CloseWindow {
         window: u64,
     },
-    /// Gives a torn-off tab a window of its own: the server splits `window`, the new window
-    /// takes `buffer`, and its handle comes back as [`RedrawEvent::TornOffTab`] so the client
-    /// can put it on the canvas that opened for it.
-    TearOffTab {
+    /// Opens an empty, unnamed buffer in the current window.
+    ///
+    /// What a canvas that is left with nothing to draw gets: the session keeps its window
+    /// and Neovim is asked for something to show in it.
+    FreshBuffer,
+    /// Gives a torn-off tab a window of its own: the server splits `window` and the new one
+    /// takes `buffer`, and its handle comes back as [`RedrawEvent::TornOffTab`] so the
+    /// client can put it on the canvas that opened for it.
+    SplitWindow {
         window: u64,
         buffer: u64,
         canvas: u64,
@@ -816,39 +813,6 @@ async fn flush_startup_messages(
     result
 }
 
-const STATUSLINES_LUA: &str = include_str!("../../lua/statuslines.lua");
-const TABS_LUA: &str = include_str!("../../lua/tabs.lua");
-const TEAR_OFF_TAB_LUA: &str = include_str!("../../lua/tear_off_tab.lua");
-
-/// Reads the JSON `lua/statuslines.lua` returns.
-fn parse_tabs(value: Value) -> Option<Tabs> {
-    let Value::String(json) = value else {
-        return None;
-    };
-    let json = json.as_str()?;
-    match serde_json::from_str::<Tabs>(json) {
-        Ok(tabs) => Some(tabs),
-        Err(err) => {
-            log::error!("Could not read the tabs reply: {err}");
-            None
-        }
-    }
-}
-
-fn parse_statuslines(value: Value) -> Option<Statuslines> {
-    let Value::String(json) = value else {
-        return None;
-    };
-    let json = json.as_str()?;
-    match serde_json::from_str::<Statuslines>(json) {
-        Ok(statuslines) => Some(statuslines),
-        Err(err) => {
-            log::error!("Could not read the statusline reply: {err}");
-            None
-        }
-    }
-}
-
 impl ParallelCommand {
     async fn execute(
         self,
@@ -893,26 +857,8 @@ impl ParallelCommand {
                 .await
                 .context("SetCurrentWindow failed")
                 .map(|_value| ()),
-            ParallelCommand::Tabs { groups } => {
-                let request: Vec<Value> = groups
-                    .into_iter()
-                    .map(|(window, buffers)| {
-                        let buffers = Value::Array(
-                            buffers.into_iter().map(|b| Value::from(b as i64)).collect(),
-                        );
-                        Value::Map(nvim_dict! { "window" => window as i64, "buffers" => buffers })
-                    })
-                    .collect();
-                nvim.exec_lua(TABS_LUA, call_args![Value::Array(request)])
-                    .await
-                    .context("Tabs failed")
-                    .map(|value| {
-                        // The strip is drawn by this client, so the reply is routed back to
-                        // the editor loop rather than used here.
-                        if let Some(tabs) = parse_tabs(value) {
-                            handler.send_redraw_event(RedrawEvent::Tabs(tabs));
-                        }
-                    })
+            ParallelCommand::FreshBuffer => {
+                nvim.command("enew").await.context("FreshBuffer failed").map(|_value| ())
             }
             ParallelCommand::SetWindowBuffer { window, buffer } => nvim
                 .exec_lua("vim.api.nvim_win_set_buf(...)", call_args![window as i64, buffer as i64])
@@ -924,40 +870,38 @@ impl ParallelCommand {
                 .await
                 .context("CloseWindow failed")
                 .map(|_value| ()),
-            ParallelCommand::TearOffTab { window, buffer, canvas } => nvim
-                .exec_lua(TEAR_OFF_TAB_LUA, call_args![window as i64, buffer as i64])
+            ParallelCommand::SplitWindow { window, buffer, canvas } => nvim
+                .call("nvim_ui_win_split", call_args![window as i64, buffer as i64])
                 .await
-                .context("TearOffTab failed")
-                .map(|value| {
-                    if let Some(torn) = value.as_u64() {
-                        // Both handles travel back: the split event names the new window but
-                        // not the canvas, and this names the canvas but not where the server
-                        // put the window. The editor needs both to place it.
-                        handler.send_redraw_event(RedrawEvent::TornOffTab {
-                            source: window,
-                            window: torn,
-                            canvas,
-                        });
-                    }
-                }),
-            ParallelCommand::Statuslines { windows } => {
-                let windows =
-                    Value::Array(windows.into_iter().map(|w| Value::from(w as i64)).collect());
-                nvim.exec_lua(STATUSLINES_LUA, call_args![windows])
-                    .await
-                    .context("Statuslines failed")
-                    .map(|value| {
-                        // The statusline is drawn by this client, so the reply is routed
-                        // back to the editor loop rather than used here.
-                        if let Some(statuslines) = parse_statuslines(value) {
-                            handler.send_redraw_event(RedrawEvent::Statuslines(statuslines));
+                .context("SplitWindow failed")
+                .and_then(|value| match value {
+                    Ok(torn) => {
+                        if let Some(torn) = torn.as_u64() {
+                            // Both handles travel back: the split event names the new window
+                            // but not the canvas, and this names the canvas but not where the
+                            // server put the window. The editor needs both to place it.
+                            handler.send_redraw_event(RedrawEvent::TornOffTab {
+                                source: window,
+                                window: torn,
+                                canvas,
+                            });
                         }
-                    })
-            }
+                        Ok(())
+                    }
+                    Err(err) => Err(anyhow::anyhow!("nvim_ui_win_split failed: {err:?}")),
+                }),
             ParallelCommand::RedrawAll => nvim
                 .exec_lua("vim.api.nvim__redraw({ valid = false, flush = true })", call_args![])
                 .await
                 .context("RedrawAll failed")
+                .map(|_value| ()),
+            ParallelCommand::RedrawWindow { window } => nvim
+                .exec_lua(
+                    "vim.api.nvim__redraw({ win = ..., valid = false, flush = true })",
+                    call_args![window as i64],
+                )
+                .await
+                .context("RedrawWindow failed")
                 .map(|_value| ()),
             ParallelCommand::StatuslineClick { window, column, button, modifier } => nvim
                 .call(
@@ -1172,7 +1116,6 @@ mod tests {
     use super::HandlerRegistry;
     use super::cmdheight_to_restore;
     use super::normalize_file_drop_path;
-    use super::parse_statuslines;
     use crate::window::SessionId;
 
     #[test]
@@ -1260,39 +1203,5 @@ mod tests {
     #[test]
     fn cmdheight_restore_skips_zero_without_pre_attach_value() {
         assert_eq!(cmdheight_to_restore(None, &Value::from(0), super::SID_API_CLIENT), None);
-    }
-    #[test]
-    fn parses_the_statusline_reply() {
-        let json = r#"{
-            "statusline": {"fg": 16777215, "bg": 3355443},
-            "separator": {"fg": 5592405},
-            "fill": "│",
-            "windows": [
-                {
-                    "window": 1000,
-                    "runs": [
-                        {"text": "[Scratch] ", "style": {"fg": 16777215, "bg": 3355443}},
-                        {"text": "1,1", "style": {"bold": true}}
-                    ]
-                }
-            ]
-        }"#;
-
-        let parsed = parse_statuslines(Value::from(json)).expect("the reply should parse");
-        assert_eq!(Some(3355443), parsed.statusline.bg);
-        assert_eq!("\u{2502}", parsed.fill);
-        assert_eq!(1, parsed.windows.len());
-        let runs = &parsed.windows[0].runs;
-        assert_eq!("[Scratch] ", runs[0].text);
-        assert_eq!(Some(16777215), runs[0].style.fg);
-        assert_eq!("1,1", runs[1].text);
-        assert!(runs[1].style.bold);
-        assert_eq!(None, runs[1].style.bg);
-    }
-
-    #[test]
-    fn a_reply_that_is_not_json_is_ignored() {
-        assert!(parse_statuslines(Value::from("not json")).is_none());
-        assert!(parse_statuslines(Value::Nil).is_none());
     }
 }

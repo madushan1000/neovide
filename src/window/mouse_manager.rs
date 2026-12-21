@@ -269,6 +269,11 @@ pub struct MouseManager {
     /// False until it says otherwise: a press on the empty part of the strip picks no tab, and
     /// nothing about it may open a window.
     tab_may_tear_off: bool,
+    /// The buffer the carried tab shows, as the editor said when the pill left the canvas.
+    ///
+    /// None until it says so, and a drop with no buffer is not a tab: the press picked
+    /// nothing, so there is nothing to tear off or to move.
+    tab_buffer: Option<u64>,
 }
 
 /// A tab a drag carried out of its window, as it was let go of.
@@ -276,8 +281,8 @@ pub struct MouseManager {
 pub struct DroppedTab {
     /// The group whose strip the tab came from.
     pub window: u64,
-    /// The column of that strip it was picked at.
-    pub column: u64,
+    /// The buffer the tab shows.
+    pub buffer: u64,
     /// Whether it may be torn off into an OS window opened for it.
     pub may_tear_off: bool,
 }
@@ -315,6 +320,7 @@ impl MouseManager {
             tab_left_window: false,
             tab_carried_by_compositor: false,
             tab_may_tear_off: false,
+            tab_buffer: None,
         }
     }
 
@@ -347,19 +353,27 @@ impl MouseManager {
             return None;
         }
         let may_tear_off = self.tab_may_tear_off;
+        let buffer = self.tab_buffer;
         self.tab_left_window = false;
         self.tab_carried_by_compositor = false;
         self.tab_may_tear_off = false;
-        self.tab_press.take().map(|press| DroppedTab {
-            window: press.window,
-            column: press.column,
-            may_tear_off,
+        self.tab_buffer = None;
+        // A press that picked no tab has no buffer behind it, and nothing about it is a tab:
+        // no window is opened for it and nothing is moved.
+        buffer.and_then(|buffer| {
+            self.tab_press.take().map(|press| DroppedTab {
+                window: press.window,
+                buffer,
+                may_tear_off,
+            })
         })
     }
 
-    /// Records where the pressed tab may go, as the editor said when the pill left the canvas.
-    pub fn hold_tab_tear_off(&mut self, may_tear_off: bool) {
+    /// Records which tab is being carried and where it may go, as the editor said when the
+    /// pill left the canvas.
+    pub fn hold_tab_tear_off(&mut self, may_tear_off: bool, buffer: u64) {
         self.tab_may_tear_off = may_tear_off;
+        self.tab_buffer = Some(buffer);
     }
 
     /// Whether the compositor carries the pressed tab, so no pointer event is this window's.

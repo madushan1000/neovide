@@ -19,6 +19,7 @@ use raw_window_handle::HasWindowHandle;
 use raw_window_handle::RawWindowHandle;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
+use skia_safe::Color4f;
 use winit::dpi;
 use winit::dpi::PhysicalPosition;
 use winit::dpi::PhysicalSize;
@@ -333,8 +334,8 @@ struct Session {
 struct PendingTabDrop {
     /// The window whose strip the tab came from.
     window: u64,
-    /// The column it was picked at, which is the tab as the editor drew it.
-    column: u64,
+    /// The buffer the tab shows.
+    buffer: u64,
     /// The view the press started in: the pointer coming back to it means the drop went
     /// nowhere, since a window it could be dropped on would be another one.
     view: WindowId,
@@ -1324,8 +1325,8 @@ impl WinitWindowWrapper {
             UserEvent::ShowProgressBar { update } => {
                 self.handle_progress_bar(target, update);
             }
-            UserEvent::StartTabDrag { title, foreground, background, may_tear_off } => {
-                self.start_tab_drag(target, title, foreground, background, may_tear_off);
+            UserEvent::StartTabDrag { title, foreground, background, buffer, may_tear_off } => {
+                self.start_tab_drag(target, title, foreground, background, buffer, may_tear_off);
             }
             _ => {}
         }
@@ -1342,8 +1343,9 @@ impl WinitWindowWrapper {
         &mut self,
         target: EventTarget,
         title: String,
-        foreground: Option<u32>,
-        background: Option<u32>,
+        foreground: Option<Color4f>,
+        background: Option<Color4f>,
+        buffer: u64,
         may_tear_off: bool,
     ) {
         // The strip is drawn on a canvas of a view, which is the one the drag starts in.
@@ -1356,10 +1358,11 @@ impl WinitWindowWrapper {
         let Some(view) = self.views.get(&window_id) else {
             return;
         };
-        // Whether the tab may be torn off is the editor's to say, and it said it at the press.
-        // It is recorded before the drag is offered, because a compositor that takes it holds
-        // the pointer, and one that cannot still has to know when the tab leaves by hand.
-        view.window.mouse_manager.borrow_mut().hold_tab_tear_off(may_tear_off);
+        // Which tab is carried, and whether it may be torn off, is the editor's to say, and it
+        // said both at the press. They are recorded before the drag is offered, because a
+        // compositor that takes it holds the pointer, and one that cannot still has to know
+        // when the tab leaves by hand.
+        view.window.mouse_manager.borrow_mut().hold_tab_tear_off(may_tear_off, buffer);
         let winit_window = view.window.winit_window.clone();
         let (image, scale_factor) = {
             let mut renderer = view.window.renderer.borrow_mut();
@@ -1930,7 +1933,7 @@ impl WinitWindowWrapper {
         proxy: &EventLoopProxy<EventPayload>,
         source: WindowId,
         window: u64,
-        column: u64,
+        buffer: u64,
     ) {
         let Some(session_id) = self.session.as_ref().map(|session| session.session_id) else {
             return;
@@ -1945,7 +1948,7 @@ impl WinitWindowWrapper {
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        session.commands.send(EditorCommand::TearOffTab { window, column, canvas });
+        session.commands.send(EditorCommand::TearOffTab { window, buffer, canvas });
         redraw_everything(&session.neovim_handler);
         // As with a popout, the session already passed `UIState::FirstFrame`: nothing has
         // been drawn into this window yet, so it has to be shown and asked to draw.
@@ -2042,7 +2045,7 @@ impl WinitWindowWrapper {
         // deadline tears it off when nothing takes it.
         self.pending_tab_drop = Some(PendingTabDrop {
             window: dropped.window,
-            column: dropped.column,
+            buffer: dropped.buffer,
             view: window_id,
             deadline: Instant::now() + TAB_DROP_TIMEOUT,
             may_tear_off: dropped.may_tear_off,
@@ -2098,10 +2101,10 @@ impl WinitWindowWrapper {
         };
         let at = (position.x as f32 / scale.width(), position.y as f32 / scale.height());
         self.tab_drag_over = None;
-        trace!("tab {} of window {} taken by canvas {canvas} at {at:?}", drop.column, drop.window);
+        trace!("tab {} of window {} taken by canvas {canvas} at {at:?}", drop.buffer, drop.window);
         self.send_to_editor(EditorCommand::MoveTabToCanvas {
             window: drop.window,
-            column: drop.column,
+            buffer: drop.buffer,
             canvas,
             at: Some(at),
         });
@@ -2140,7 +2143,7 @@ impl WinitWindowWrapper {
             trace!("the tab of window {} stays: nothing would be left on its canvas", drop.window);
             return true;
         }
-        self.tear_off_tab(event_loop, proxy, drop.view, drop.window, drop.column);
+        self.tear_off_tab(event_loop, proxy, drop.view, drop.window, drop.buffer);
         true
     }
 
@@ -2219,6 +2222,7 @@ impl WinitWindowWrapper {
     /// draw. The last view is kept, because the session needs a window to draw on.
     pub fn close_canvas(&mut self, canvas: u64) {
         if self.views.len() <= 1 {
+            self.reopen_canvas(canvas);
             return;
         }
         let Some(window_id) = self.window_for_canvas(canvas) else {
@@ -2230,6 +2234,35 @@ impl WinitWindowWrapper {
             // safe because every window shares one display and no window owns it.
             drop(view);
         }
+    }
+
+    /// Gives the canvas of the last view something to draw again.
+    ///
+    /// The window that showed it went away with the canvas, and the session needs one, so
+    /// the OS window is kept and Neovim is asked for an empty buffer. The window that takes
+    /// it is left to the frame check: a window the server tiles that no tree holds is what
+    /// it puts back, on the canvas that is left. The size is reported here because the
+    /// report is what makes a canvas — without it the window has nowhere to be placed and
+    /// the OS window keeps whatever it last drew.
+    fn reopen_canvas(&mut self, canvas: u64) {
+        let Some(window_id) = self.window_for_canvas(canvas) else {
+            return;
+        };
+        let grid_scale = {
+            let Some(route) = self.views.get(&window_id) else {
+                return;
+            };
+            route.window.renderer.borrow().grid_renderer.grid_scale
+        };
+        let grid_size = self.get_grid_size_from_window(window_id, grid_scale, MIN_GRID_SIZE);
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        session.commands.send(EditorCommand::SetCanvasSize {
+            canvas,
+            size: crate::editor::Size::new(grid_size.width as u64, grid_size.height as u64),
+        });
+        send_ui(ParallelCommand::FreshBuffer, &session.neovim_handler);
     }
 
     /// Closes a window of a session that has others: its canvas merges back into one.
@@ -2919,33 +2952,25 @@ impl WinitWindowWrapper {
         }
     }
 
+    /// The OS window the user is typing in.
+    ///
+    /// `focused_views` is the set `nvim_ui_set_focus` is driven from, so it is the answer the
+    /// editor has rather than a second opinion asked of winit: a window the client thinks has
+    /// the focus and one winit says has it cannot disagree then. A single view is that view
+    /// even while it has no focus, because nothing else could be. Winit is asked last, for the
+    /// frame between a window appearing and its focus event arriving.
     pub fn get_focused_route(&self) -> Option<WindowId> {
-        if let Some(id) = self.views.iter().find_map(|(key, val)| {
-            if (!val.window.winit_window.has_focus() && self.views.len() == 1)
-                || val.window.winit_window.has_focus()
-            {
-                Some(*key)
-            } else {
-                None
-            }
-        }) {
+        if let Some(id) = self.focused_views.iter().copied().find(|id| self.views.contains_key(id))
+        {
             return Some(id);
         }
-
-        #[cfg(target_os = "macos")]
-        {
-            if let Some(id) = self
-                .window_navigation
-                .window_mru
-                .iter()
-                .copied()
-                .find(|candidate| self.views.contains_key(candidate))
-            {
-                return Some(id);
-            }
+        if self.views.len() == 1 {
+            return self.views.keys().next().copied();
         }
-
-        self.views.keys().next().copied()
+        self.views
+            .iter()
+            .find_map(|(id, view)| view.window.winit_window.has_focus().then_some(*id))
+            .or_else(|| self.views.keys().next().copied())
     }
 
     /// The window that shows `canvas`, if one does.

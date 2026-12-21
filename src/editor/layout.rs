@@ -134,6 +134,11 @@ pub struct Gutter {
     pub axis: Axis,
     /// Cells that child has along `axis` right now, which a drag moves from.
     pub size: u64,
+    /// The window the gutter's appearance is taken from: the first window of the child
+    /// before it, which is the one Neovim would have drawn a separator column to the right
+    /// of. `'fillchars'` and `'winhighlight'` are per window, so a column carries the
+    /// character and the colours of a window rather than of the session.
+    pub owner: Option<u64>,
 }
 
 /// The visible window set of the current tabpage.
@@ -366,19 +371,6 @@ impl Layout {
             window = self.window(current);
         }
         window
-    }
-
-    /// The cells kept between side-by-side children, in tree order.
-    ///
-    /// These are the columns a client draws its vertical separator in. A stacked pair is
-    /// divided by the statusline row of the window above, which the strip drawing already
-    /// owns, so only the column gutters are drawn here.
-    pub fn separator_rects(&self, canvas: Size) -> Vec<GridRect<u64>> {
-        self.gutters(canvas)
-            .into_iter()
-            .filter(|gutter| gutter.axis == Axis::Columns)
-            .map(|gutter| gutter.rect)
-            .collect()
     }
 
     /// The cells a client draws its separators in, with what each one separates.
@@ -935,6 +927,14 @@ fn collect_leaves(node: &Node, leaves: &mut Vec<Leaf>) {
     }
 }
 
+/// The first window of `node` in tree order, which is the topmost and leftmost of them.
+fn first_window(node: &Node) -> Option<u64> {
+    match node {
+        Node::Leaf(leaf) => Some(leaf.window),
+        Node::Split(split) => split.children.iter().find_map(first_window),
+    }
+}
+
 /// Collects the gutter cells of every column split, mirroring [`assign_rects`].
 fn gutters_in(
     node: &Node,
@@ -996,7 +996,14 @@ fn gutters_in(
                 _ => None,
             };
             if let Some(rect) = rect {
-                gutters.push(Gutter { rect, path: path.clone(), index, axis, size: share });
+                gutters.push(Gutter {
+                    rect,
+                    path: path.clone(),
+                    index,
+                    axis,
+                    size: share,
+                    owner: first_window(child),
+                });
             }
             offset += gap;
         }
@@ -1255,7 +1262,7 @@ mod tests {
         assert_eq!(Axis::Rows, gutters[0].axis);
         assert_eq!(12, gutters[0].size);
         // It is not drawn as a separator: the statusline strip already covers it.
-        assert!(layout.separator_rects(CANVAS).is_empty());
+        assert!(layout.gutters(CANVAS).iter().all(|gutter| gutter.axis != Axis::Columns));
     }
 
     #[test]
@@ -1652,6 +1659,21 @@ mod tests {
     }
 
     #[test]
+    fn a_gutter_names_the_window_it_belongs_to() {
+        let mut layout = Layout::new();
+        layout.set_chrome(Chrome { tabline: 0, statusline: 0, separator: 1 });
+        layout.upsert(1, 2);
+        // Window 1 keeps its grid and window 3 is the new one on its right.
+        layout.split(1, 3, 4, Edge::Right);
+
+        let gutters = layout.gutters(CANVAS);
+
+        // A column belongs to the window on its left, which is the one whose `'fillchars'`
+        // and `WinSeparator` Neovim would have drawn it with.
+        assert_eq!(Some(1), gutters[0].owner);
+    }
+
+    #[test]
     fn separators_are_the_cells_no_window_gets() {
         let mut layout = Layout::new();
         layout.set_chrome(Chrome { tabline: 0, statusline: 0, separator: 1 });
@@ -1659,7 +1681,12 @@ mod tests {
         layout.split(1, 2, 4, Edge::Right);
         layout.split(2, 3, 6, Edge::Right);
 
-        let separators = layout.separator_rects(CANVAS);
+        let separators: Vec<GridRect<u64>> = layout
+            .gutters(CANVAS)
+            .into_iter()
+            .filter(|gutter| gutter.axis == Axis::Columns)
+            .map(|gutter| gutter.rect)
+            .collect();
         assert_eq!(2, separators.len());
 
         // Each gutter sits exactly between two panes and spans the whole height.
