@@ -17,7 +17,7 @@ and make sure `~/.local/bin` is in path
 Beware that I asked deepseek v4.1 flash to fuck with neovide and neovim until this feature started working. So I can't promise nothing is broken.
 
 You can have a native gui tabline, you can drag drop these tabs outside of the neovide window to create a new window with tabs, or reorder tabs on the same window.
-There are a few keybind you can use to move tabs around, move between gui windows and splits. Nothing is bound by default.
+There are a few keybinds you can use to move tabs around, move between gui windows and splits. Nothing is bound by default.
 
 ```lua
 
