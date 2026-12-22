@@ -2578,12 +2578,14 @@ impl Editor {
                 self.merge_tabs_into_canvas(from, into);
             }
             EditorCommand::DismissMessages => {
-                if self.ext_windows && self.messages.paging() {
-                    self.messages.clear();
-                    self.draw_messages();
+                if self.ext_windows && !self.messages.is_empty() {
+                    // A message or the `:messages` history is what the user is dismissing, and
+                    // either of them goes now that they have done something; `clear()` ends the
+                    // paging with the messages.
+                    self.dismiss_messages();
                     // No redraw follows a dismissal: nothing changed on Neovim's side, so
-                    // the batch that clears the band has to be sent from here or the
-                    // history stays on screen.
+                    // the batch that clears the band has to be sent from here or the message
+                    // stays on screen.
                     self.flush_draw_batch();
                 }
             }
@@ -3610,6 +3612,7 @@ impl Editor {
         if !self.ext_windows || self.messages.is_empty() {
             return;
         }
+        trace!("dismissing the message band");
         self.messages.clear();
         self.draw_messages();
     }
