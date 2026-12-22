@@ -27,8 +27,6 @@ use winit::event::MouseButton;
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::event_loop::EventLoopProxy;
-use winit::keyboard::KeyCode;
-use winit::keyboard::PhysicalKey;
 use winit::window::Cursor;
 use winit::window::DragIcon;
 use winit::window::Fullscreen;
@@ -60,7 +58,6 @@ use crate::bridge::SerialCommand;
 use crate::bridge::SessionTarget;
 use crate::bridge::SessionTransition;
 use crate::bridge::StartupMessage;
-use crate::bridge::TabCommand;
 use crate::bridge::TabDrag;
 use crate::bridge::TransitionFailure;
 use crate::bridge::send_ui;
@@ -316,13 +313,15 @@ struct Session {
     font_changed_last_frame: bool,
 }
 
-/// A tab a drag carries, as the compositor says where it is.
+/// What a drag the compositor carries last reported, as the window it is over.
 ///
 /// The pointer is the compositor's for the whole of a drag, so the drag is the only report of
-/// it: the window it is over, and where inside that window. That position is what decides the
-/// pane a tab lands in, and where the hint is drawn.
+/// it: the window it is over, and where inside that window. A tab and a statusline press are
+/// both carried this way, and the position answers for both — the pane a tab lands in, and the
+/// place a carried window is split at. Only one drag is ever in flight, so one record is
+/// enough.
 #[derive(Clone, Copy, Debug)]
-struct TabDragOver {
+struct DragOverAt {
     window: WindowId,
     position: PhysicalPosition<f64>,
 }
@@ -385,8 +384,9 @@ pub struct WinitWindowWrapper {
     /// so moving between windows of one session is not a focus transition and must not
     /// reach `nvim_ui_set_focus`.
     focused_views: FxHashSet<WindowId>,
-    /// Where the tab a drag carries was last over a window of this session.
-    tab_drag_over: Option<TabDragOver>,
+    /// Where the drag the compositor carries — a tab, or a press on a statusline — was last
+    /// over a window of this session.
+    drag_over: Option<DragOverAt>,
     /// Where this client put the OS window of each canvas, by canvas.
     ///
     /// A canvas outlives its OS window: a tabpage switch can leave one with nothing of the
@@ -430,7 +430,7 @@ impl WinitWindowWrapper {
             keyboard_manager: KeyboardManager::new(settings.clone()),
             ui_state: UIState::Initing,
             focused_views: Default::default(),
-            tab_drag_over: None,
+            drag_over: None,
             canvas_positions: Default::default(),
             settings: settings.clone(),
             clipboard: clipboard_handle,
@@ -908,10 +908,6 @@ impl WinitWindowWrapper {
         if shortcut_handling.overlay_consumed {
             return Some(OverlayEvent::Unchanged);
         }
-        // Taken before the window is borrowed, because a tab command is the editor's.
-        let tab_shortcut =
-            !shortcut_handling.keyboard_consumed && self.handle_tab_shortcut(window_id, event);
-
         self.dismiss_message_history(event);
 
         let route = self.views.get_mut(&window_id)?;
@@ -930,7 +926,7 @@ impl WinitWindowWrapper {
             )
         };
 
-        if !shortcut_handling.keyboard_consumed && !tab_shortcut {
+        if !shortcut_handling.keyboard_consumed {
             self.keyboard_manager.handle_event(event, neovim_handler);
         }
 
@@ -967,65 +963,12 @@ impl WinitWindowWrapper {
         }
     }
 
-    /// Turns the keys a tab strip deserves into commands, when the client owns the layout.
-    ///
-    /// Control with Tab walks the group, Control with a digit picks the tab at that position,
-    /// and Control with Shift and W closes the one the group shows. Nothing else is taken:
-    /// plain Control with W stays Neovim's window prefix, because a GUI cannot tell a bare
-    /// `C-w` from the start of `C-w v` before the next key arrives, and eating it would
-    /// either delay every `C-w` command or break them.
-    /// @return whether the key was taken
-    fn handle_tab_shortcut(&mut self, window_id: WindowId, event: &WindowEvent) -> bool {
-        if !self.settings.get::<CmdLineSettings>().ext_windows {
-            return false;
-        }
-        let WindowEvent::KeyboardInput { event: key_event, is_synthetic: false, .. } = event else {
-            return false;
-        };
-        if key_event.state != ElementState::Pressed {
-            return false;
-        }
-        let modifiers = self.keyboard_manager.modifiers();
-        if !modifiers.control_key() {
-            return false;
-        }
-        let command = match key_event.physical_key {
-            PhysicalKey::Code(KeyCode::Tab) => {
-                if modifiers.shift_key() {
-                    TabCommand::Previous
-                } else {
-                    TabCommand::Next
-                }
-            }
-            PhysicalKey::Code(KeyCode::KeyW) if modifiers.shift_key() => TabCommand::Close,
-            PhysicalKey::Code(KeyCode::Digit1) => TabCommand::Select(1),
-            PhysicalKey::Code(KeyCode::Digit2) => TabCommand::Select(2),
-            PhysicalKey::Code(KeyCode::Digit3) => TabCommand::Select(3),
-            PhysicalKey::Code(KeyCode::Digit4) => TabCommand::Select(4),
-            PhysicalKey::Code(KeyCode::Digit5) => TabCommand::Select(5),
-            PhysicalKey::Code(KeyCode::Digit6) => TabCommand::Select(6),
-            PhysicalKey::Code(KeyCode::Digit7) => TabCommand::Select(7),
-            PhysicalKey::Code(KeyCode::Digit8) => TabCommand::Select(8),
-            PhysicalKey::Code(KeyCode::Digit9) => TabCommand::Select(9),
-            _ => return false,
-        };
-        let Some(canvas) = self.views.get(&window_id).map(|view| view.canvas) else {
-            return false;
-        };
-        let Some(session) = self.session.as_ref() else {
-            return false;
-        };
-        trace!("tab command {command:?} for canvas {canvas}");
-        session.neovim_handler.send_redraw_event(RedrawEvent::TabCommand { canvas, command });
-        true
-    }
-
     pub fn handle_window_event(&mut self, window_id: WindowId, event: WindowEvent) -> bool {
         // A drag the compositor carries reports itself, because the pointer is the
         // compositor's for the whole of it: no other event says where a carried tab is.
         match event {
             WindowEvent::DragOver { position } => {
-                self.tab_drag_over(window_id, position);
+                self.drag_over(window_id, position);
                 return true;
             }
             WindowEvent::DragLeft => {
@@ -1425,10 +1368,12 @@ impl WinitWindowWrapper {
 
     /// Hands a pill under the pointer to the compositor, which carries it from then on.
     ///
-    /// Nothing another client accepts is offered: the drag exists for the image it carries,
-    /// and it ends with the release whichever window it is over. @return whether it started
+    /// Nothing reads what the drag carries: it exists for the image the compositor draws, and
+    /// it ends with the release whichever window it is over. A window of this one still takes
+    /// the offer, which is the only way a release over it arrives as a drop rather than as the
+    /// same `leave` a drag that moved on sends. @return whether it started
     fn start_pill_drag(
-        &self,
+        &mut self,
         winit_window: &winit::window::Window,
         title: String,
         icon: Option<DragIcon>,
@@ -1436,6 +1381,9 @@ impl WinitWindowWrapper {
         match winit_window.start_drag(&["application/x-neovide-tab"], icon) {
             Ok(()) => {
                 trace!("carrying the pill {title:?} with the compositor's drag");
+                // Where the last drag was over is history: this one has not reported itself
+                // anywhere yet, and a drop reads the record as its own position.
+                self.drag_over = None;
                 true
             }
             Err(error) => {
@@ -2022,7 +1970,13 @@ impl WinitWindowWrapper {
                 session.commands.send(EditorCommand::TearOffTab { window, buffer, canvas });
             }
             CanvasUse::Popout { window: Some(window) } => {
-                session.commands.send(EditorCommand::MoveWindowToCanvas { window, canvas });
+                // A canvas opened for the drag has no panes yet: the window it was opened
+                // for takes the whole of it, which is the place it was dropped on.
+                session.commands.send(EditorCommand::MoveWindowToCanvas {
+                    window,
+                    canvas,
+                    at: None,
+                });
             }
             CanvasUse::Popout { window: None } => {
                 session.commands.send(EditorCommand::MoveCurrentWindowToCanvas(canvas));
@@ -2082,12 +2036,29 @@ impl WinitWindowWrapper {
         self.begin_pane_drop(window_id, *over) || self.begin_tab_drop(window_id, *over)
     }
 
-    /// A tab a drag carries is over `window_id`, at `position` inside it.
+    /// A drag the compositor carries is over `window_id`, at `position` inside it.
     ///
-    /// The pane it is over is the pane it would land in, so the editor is told to say which
-    /// one that is: the hint follows the pointer, and the drop lands where the hint was.
-    fn tab_drag_over(&mut self, window_id: WindowId, position: PhysicalPosition<f64>) {
-        if !self.tab_drag_in_flight() {
+    /// Only a gesture of this client's is worth remembering: the drag events arrive for any
+    /// drag over a window, from any application. A tab's pane is the pane it would land in, so
+    /// the editor is told to say which one that is, and the hint follows the pointer — but only
+    /// over another OS window. Over the one the drag started in there is nothing to be said:
+    /// its strip is on screen and is what the tab goes back on, and the hint would be drawn over
+    /// exactly that strip. A window carried by a statusline press has no hint at all, but the
+    /// position is still where it would be split, so it is recorded either way.
+    fn drag_over(&mut self, window_id: WindowId, position: PhysicalPosition<f64>) {
+        let tab = self.tab_drag_in_flight();
+        if !tab && !self.pane_drag_in_flight() {
+            return;
+        }
+        self.drag_over = Some(DragOverAt { window: window_id, position });
+        if !tab {
+            return;
+        }
+        // A tab drag that has left its own window — over the title bar and back, say — is
+        // still that window's tab, and it goes back on its strip rather than asking where in
+        // that window it would land.
+        if self.tab_drag_source() == Some(window_id) {
+            self.send_to_editor(EditorCommand::HideTabDrop);
             return;
         }
         let Some(view) = self.views.get(&window_id) else {
@@ -2096,14 +2067,18 @@ impl WinitWindowWrapper {
         let canvas = view.canvas;
         let scale = view.window.renderer.borrow().grid_renderer.grid_scale;
         let at = (position.x as f32 / scale.width(), position.y as f32 / scale.height());
-        self.tab_drag_over = Some(TabDragOver { window: window_id, position });
         self.send_to_editor(EditorCommand::ShowTabDrop { canvas, at });
     }
 
     /// The drag that was over `window_id` left it, or was let go of over it.
+    ///
+    /// Where the drag was is kept: the drop that ends the gesture reads it, and a compositor
+    /// that performs the drop sends this leave before the source hears the drag is over, so
+    /// clearing it here would be clearing the answer the drop needs. The record is emptied
+    /// when the next drag starts and when a drop has read it. The hint is not kept, because
+    /// it is about the pointer being there now.
     fn tab_drag_left(&mut self, window_id: WindowId) {
-        if self.tab_drag_over.is_none_or(|over| over.window == window_id) {
-            self.tab_drag_over = None;
+        if self.drag_over.is_none_or(|over| over.window == window_id) {
             self.send_to_editor(EditorCommand::HideTabDrop);
         }
     }
@@ -2112,8 +2087,22 @@ impl WinitWindowWrapper {
     ///
     /// The drag events arrive for any drag over a window, from any application: only one of
     /// ours is a tab that would land in a pane.
-    fn tab_drag_in_flight(&self) -> bool {
-        self.views.values().any(|view| view.window.mouse_manager.borrow().carries_tab())
+    fn tab_drag_in_flight(&self) -> bool { self.tab_drag_source().is_some() }
+
+    /// The window whose strip the tab the compositor carries was lifted from.
+    fn tab_drag_source(&self) -> Option<WindowId> {
+        self.views
+            .iter()
+            .find(|(_, view)| view.window.mouse_manager.borrow().carries_tab())
+            .map(|(window_id, _)| *window_id)
+    }
+
+    /// Whether a window of this session is carrying a pane the compositor drew.
+    ///
+    /// A statusline press that left its window moves that window, and the drag the compositor
+    /// carries is the only report of where the pointer — and so the drop — is.
+    fn pane_drag_in_flight(&self) -> bool {
+        self.views.values().any(|view| view.window.mouse_manager.borrow().carries_pane())
     }
 
     /// Hands a command to the editor, when there is one to hand it to.
@@ -2130,9 +2119,9 @@ impl WinitWindowWrapper {
     /// window of this one is a tear-off, and that is the gesture's other answer rather than a
     /// failure, so it happens now too.
     ///
-    /// A drop over the window the press started in moves nothing: a strip is not something a
-    /// tab is dropped onto, and the window that made the drop hear about it is the only answer
-    /// the platform gives for a drag that never left.
+    /// A drop over the window the press started in puts the tab back on its strip, at the cell
+    /// it was let go of: that is a drag that left the window — over the title bar, say — and
+    /// came back, and the tab is still that window's.
     /// @return whether this ended a drag of a tab
     fn begin_tab_drop(&mut self, window_id: WindowId, over: Option<WindowId>) -> bool {
         let dropped = self
@@ -2153,16 +2142,27 @@ impl WinitWindowWrapper {
             Some(over) => {
                 // Where inside that window the drag was last reported, read before the state
                 // the report set is cleared.
-                let at = self
-                    .tab_drag_over
-                    .filter(|over_at| over_at.window == over)
-                    .map(|at| at.position);
-                self.tab_drag_over = None;
+                let at =
+                    self.drag_over.filter(|over_at| over_at.window == over).map(|at| at.position);
+                self.drag_over = None;
                 self.send_to_editor(EditorCommand::HideTabDrop);
                 if over == window_id {
-                    // Back over the window the press was in, which moves nothing: the strip
-                    // it came from is not a place a tab is dropped onto.
+                    // Back over the window the press was in. The compositor carried this drag
+                    // from the moment the pill left the window, so there is no strip under the
+                    // pointer to read: the cell the drag last reported inside this window is
+                    // where the tab goes, which is where it would have gone for a release.
                     trace!("tab {} let go of over its own window", dropped.buffer);
+                    if let (Some(at), Some(view)) = (at, self.views.get(&window_id)) {
+                        let canvas = view.canvas;
+                        let scale = view.window.renderer.borrow().grid_renderer.grid_scale;
+                        let at = (at.x as f32 / scale.width(), at.y as f32 / scale.height());
+                        self.send_to_editor(EditorCommand::TabDropOnWindow {
+                            window: dropped.window,
+                            buffer: dropped.buffer,
+                            canvas,
+                            at,
+                        });
+                    }
                     return true;
                 }
                 self.move_tab_to_view(over, dropped.window, dropped.buffer, at);
@@ -2171,7 +2171,7 @@ impl WinitWindowWrapper {
             // Let go of over nothing at all: the gesture is a tear-off, which is what an OS
             // window is opened for.
             None => {
-                self.tab_drag_over = None;
+                self.drag_over = None;
                 self.send_to_editor(EditorCommand::HideTabDrop);
                 if !dropped.may_tear_off {
                     // A tear-off would take the window itself, and the canvas it came from
@@ -2220,6 +2220,9 @@ impl WinitWindowWrapper {
     /// The compositor carried the drag, so the release never reached this window: it ends with
     /// the report that names the window the drop happened over, which is the answer the press
     /// could not give. Over its own window, or over nothing, the window stays where it is.
+    ///
+    /// Where inside that window it was let go of comes from the same drag, and it is what
+    /// decides the place the window takes there — the side of the pane the pointer was nearest.
     /// @return whether this ended such a drag
     fn begin_pane_drop(&mut self, window_id: WindowId, over: Option<WindowId>) -> bool {
         let dropped = self
@@ -2229,16 +2232,28 @@ impl WinitWindowWrapper {
         let Some(window) = dropped else {
             return false;
         };
-        let Some(over) = over.filter(|over| *over != window_id) else {
+        let Some(over) = over else {
+            trace!("window {window} let go of over no window of this one");
+            return true;
+        };
+        if over == window_id {
             trace!("window {window} let go of where it was");
             return true;
-        };
-        let Some(canvas) = self.views.get(&over).map(|view| view.canvas) else {
+        }
+        let Some(view) = self.views.get(&over) else {
             return true;
         };
-        trace!("window {window} dropped on canvas {canvas}");
+        let canvas = view.canvas;
+        // Where the drag last reported itself inside that window: the release is the
+        // compositor's, so the position it stopped at is the drop's own answer.
+        let scale = view.window.renderer.borrow().grid_renderer.grid_scale;
+        let at = self.drag_over.filter(|over_at| over_at.window == over).map(|at| {
+            (at.position.x as f32 / scale.width(), at.position.y as f32 / scale.height())
+        });
+        self.drag_over = None;
+        trace!("window {window} dropped on canvas {canvas} at {at:?}");
         if let Some(session) = self.session.as_ref() {
-            session.commands.send(EditorCommand::MoveWindowToCanvas { window, canvas });
+            session.commands.send(EditorCommand::MoveWindowToCanvas { window, canvas, at });
             redraw_everything(&session.neovim_handler);
         }
         if let Some(view) = self.views.get(&over) {
@@ -2313,7 +2328,7 @@ impl WinitWindowWrapper {
         // because every window shares one display and no window owns it.
         drop(view);
         if let Some(session) = self.session.as_ref() {
-            session.commands.send(EditorCommand::MergeCanvas { from: canvas, into });
+            session.commands.send(EditorCommand::MergeTabsIntoCanvas { from: canvas, into });
             redraw_everything(&session.neovim_handler);
         }
     }

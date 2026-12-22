@@ -32,6 +32,7 @@ use crate::editor::is_chrome_grid;
 use crate::editor::is_drag_pill_grid;
 use crate::editor::is_separator_grid;
 use crate::editor::is_statusline_grid;
+use crate::editor::is_tab_drop_grid;
 use crate::editor::is_tabline_grid;
 use crate::renderer::MessageSelection;
 use crate::renderer::Renderer;
@@ -66,11 +67,15 @@ fn window_under_pointer<'b>(
     if neovim_finds_window {
         Some(full_region)
     } else {
-        // The pill a dragged tab is carried in is drawn over everything, so it would
-        // answer for whatever it covers: a drop sees the strip underneath it.
-        regions
-            .iter()
-            .rfind(|details| !is_drag_pill_grid(details.id) && details.region.contains(&position))
+        // The pill a dragged tab is carried in, and the outline a drag draws around a pane,
+        // are drawn over everything, so they would answer for whatever they cover: a drop
+        // sees the strip underneath them. The outline covers the target pane's own tab strip,
+        // which is where a tab between two tabs of one group is dropped.
+        regions.iter().rfind(|details| {
+            !is_drag_pill_grid(details.id)
+                && !is_tab_drop_grid(details.id)
+                && details.region.contains(&position)
+        })
     }
 }
 
@@ -354,6 +359,10 @@ impl MouseManager {
         self.pane_carried_by_compositor = true;
         self.pane_window = Some(window);
     }
+
+    /// Whether the compositor carries the window a statusline press moved, so the only report
+    /// of where the pointer is comes from the drag itself.
+    pub fn carries_pane(&self) -> bool { self.pane_carried_by_compositor }
 
     /// The window that press was moving, as the drag the compositor carried ends.
     ///
@@ -891,6 +900,9 @@ impl MouseManager {
                 window: press.window,
                 from: press.column,
                 to: self.strip_under_pointer(editor_state),
+                // Where it was let go of, in canvas cells: a release that names no strip is
+                // still a drop on the pane the pointer is in.
+                at: self.window_position / *editor_state.grid_scale,
             });
             // The tab is let go of: whatever the release did with it, the pill has no reason
             // to stay where the pointer left it.

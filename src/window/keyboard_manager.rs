@@ -47,9 +47,6 @@ impl KeyboardManager {
         }
     }
 
-    /// The modifiers held now, as the last `ModifiersChanged` reported them.
-    pub fn modifiers(&self) -> winit::keyboard::ModifiersState { self.modifiers.state() }
-
     #[cfg(target_os = "macos")]
     pub fn current_modifiers(&self) -> Modifiers { self.modifiers }
 

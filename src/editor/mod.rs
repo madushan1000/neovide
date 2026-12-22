@@ -85,6 +85,7 @@ use crate::renderer::WindowDrawCommand;
 use crate::renderer::rendered_window::BASE_GRID_ID;
 use crate::running_tracker::RunningTracker;
 use crate::settings::Settings;
+use crate::units::GridPos;
 use crate::units::GridRect;
 use crate::units::GridSize;
 use crate::window::CanvasUse;
@@ -398,6 +399,13 @@ pub fn is_tabline_grid(grid: u64) -> bool { (TABLINE_GRID_BASE..DRAG_PILL_GRID_I
 /// is ever clicked on it, and a drop has to see the strip the pill covers.
 pub fn is_drag_pill_grid(grid: u64) -> bool { grid == DRAG_PILL_GRID_ID }
 
+/// Whether `grid` is one of the outline strips a tab drag draws around a pane.
+///
+/// Feedback, drawn above every strip it covers — including the pane's own tab strip — so it
+/// is not part of the layout either: a drop has to see the strip underneath, and a strip
+/// that is answered for by the outline is a strip nothing can be dropped on.
+pub fn is_tab_drop_grid(grid: u64) -> bool { grid >= TAB_DROP_GRID_BASE }
+
 /// How many rows messages may take over the layout.
 ///
 /// Neovim keeps its message area a couple of rows tall and lets older messages scroll
@@ -466,6 +474,17 @@ fn drop_index(list: &[u64], runs: &[TabRun], column: u64, moving: u64) -> usize 
         return without.len();
     };
     if column < (run.start + run.end) / 2 { position } else { position + 1 }
+}
+
+/// Whether the release that ends a press on `run` closes its tab, or is a drag.
+///
+/// A press on the close glyph closes the tab only when the button comes up on the tab it was
+/// pressed on. Letting go over another tab, another strip or a pane is the end of a drag, and
+/// closing there would hide a buffer the pointer was carrying away to somewhere else.
+fn closes_on_release(run: TabRun, from: u64, window: u64, to: Option<(u64, u64)>) -> bool {
+    let on_close = run.close.is_some_and(|(start, end)| start <= from && from < end);
+    let on_its_own_tab = matches!(to, Some((strip, column)) if strip == window && run.start <= column && column < run.end);
+    on_close && on_its_own_tab
 }
 
 /// The longest a tab strip may go without its tabs being asked about.
@@ -544,7 +563,12 @@ pub enum EditorCommand {
     /// Put the window the cursor is in on `canvas`, out of whichever one it is on now.
     MoveCurrentWindowToCanvas(u64),
     /// Put `window` on `canvas`, out of whichever one it is on now.
-    MoveWindowToCanvas { window: u64, canvas: u64 },
+    ///
+    /// `at` is where the window was let go, in cells of `canvas`: a window dropped on a pane
+    /// takes the side of it nearest the pointer, which is the part of the canvas it was
+    /// dragged into. Without a point the row it joins ends it, which is where a window moves
+    /// to with nothing to say about a place.
+    MoveWindowToCanvas { window: u64, canvas: u64, at: Option<(f32, f32)> },
     /// Moves the tab picked at `column` of `window`'s strip into the group on `canvas`.
     ///
     /// The tab leaves the group it came from and joins the other one, which shows it: a tab
@@ -556,6 +580,15 @@ pub enum EditorCommand {
     /// panes, so the point is what picks the one that takes the tab; without it the group
     /// Neovim's cursor is in is the one.
     MoveTabToCanvas { window: u64, buffer: u64, canvas: u64, at: Option<(f32, f32)> },
+    /// Puts `buffer` back on the strip of `window`, from a drag the compositor carried.
+    ///
+    /// The pill left its own OS window — over the title bar, say — so the compositor took the
+    /// drag and the release is a drop rather than a release a strip can read. It landed back
+    /// on the window it came from, at `at` in cells of `canvas`, and nothing about that is a
+    /// move to another window: another pane of the same window takes the tab whole, and its
+    /// own pane takes it at the cell it was let go of, which is where it would have gone had
+    /// the pointer never left.
+    TabDropOnWindow { window: u64, buffer: u64, canvas: u64, at: (f32, f32) },
     /// A tab a drag carries is over `canvas`, at `at` in cells.
     ///
     /// The pane it is over is the pane it would land in, and a drag over another OS window
@@ -581,8 +614,14 @@ pub enum EditorCommand {
     /// window of its own, so this is a split: the server makes the window, and the client
     /// puts it straight onto the new canvas instead of beside its source.
     TearOffTab { window: u64, buffer: u64, canvas: u64 },
-    /// Every window on `from` moves to `into`, and `from` stops existing.
-    MergeCanvas { from: u64, into: u64 },
+    /// The tabs of every window on `from` join the first window on `into`, and `from` stops
+    /// existing.
+    ///
+    /// A canvas is one OS window, so its panes are what the user just closed: taking their tabs
+    /// means the buffers are still open in the group that is left, on one strip, rather than
+    /// arriving as a row of splits that nobody arranged. The panes themselves go, which is what
+    /// closing their OS window asked for.
+    MergeTabsIntoCanvas { from: u64, into: u64 },
     /// The OS window showing `canvas` got the focus, so a window on it should be current.
     FocusCanvas { canvas: u64 },
     /// The user is done reading: take the history down if that is what is showing.
@@ -1468,14 +1507,14 @@ impl Editor {
                 }
                 self.draw_tabs_now();
             }
-            RedrawEvent::TabRelease { window, from, to } => {
-                self.handle_tab_release(window, from, to);
+            RedrawEvent::TabRelease { window, from, to, at } => {
+                self.handle_tab_release(window, from, to, at);
             }
             RedrawEvent::WinBuffer { window, buffer } => {
                 self.record_window_buffer(window, buffer);
             }
-            RedrawEvent::TabCommand { canvas, command } => {
-                self.handle_tab_command(canvas, command);
+            RedrawEvent::WinTab { window, command } => {
+                self.handle_tab_command(window, command);
             }
             RedrawEvent::WinStatusline { window, runs } => {
                 self.statuslines.insert(window, runs);
@@ -1894,6 +1933,27 @@ impl Editor {
             .map(|leaf| leaf.window)
     }
 
+    /// The side of `pane` that `at` is nearest, in cells of `canvas`.
+    ///
+    /// A tree with no rectangle for the pane is one the pane is not in, and the right of it is
+    /// where the row the window would otherwise join ends it.
+    fn edge_at(&self, canvas: u64, pane: u64, at: (f32, f32)) -> Edge {
+        let Some(state) = self.canvases.get(&canvas) else {
+            return Edge::Right;
+        };
+        let Some(grid) = state
+            .layout
+            .leaves()
+            .into_iter()
+            .find(|leaf| leaf.window == pane)
+            .map(|leaf| leaf.grid)
+        else {
+            return Edge::Right;
+        };
+        let rects = state.layout.rects(self.layout_canvas(canvas));
+        rects.get(&grid).copied().map_or(Edge::Right, |rect| nearest_edge(rect, at))
+    }
+
     /// Outlines the pane of `canvas` that holds `at`, as the pane a carried tab would land
     /// in.
     fn show_tab_drop(&mut self, canvas: u64, at: (f32, f32)) {
@@ -2234,9 +2294,14 @@ impl Editor {
     /// server hearing about it: the leaf leaves one tree and joins the other, and the next
     /// layout pass gives it a rectangle there. Which OS window shows that canvas is the
     /// caller's business.
-    fn move_to_canvas(&mut self, grid: u64, canvas: u64) -> bool {
+    ///
+    /// `at` is where the window was let go of, in cells of `canvas`: the pane it was dropped
+    /// on takes it on the side nearest the point, so a window dragged into the left half of a
+    /// pane ends up left of it. A canvas the point names no pane of is the row the window
+    /// joins the end of.
+    fn move_to_canvas(&mut self, grid: u64, canvas: u64, at: Option<(f32, f32)>) -> bool {
         let from = self.canvas_id_of(grid);
-        trace!("move grid {grid} from canvas {from} to canvas {canvas}");
+        trace!("move grid {grid} from canvas {from} to canvas {canvas} at {at:?}");
         if from == canvas {
             return false;
         }
@@ -2244,6 +2309,11 @@ impl Editor {
         else {
             return false;
         };
+        // A window the tree already holds is refreshed rather than split in twice.
+        let target =
+            at.and_then(|at| self.pane_at(canvas, at).map(|pane| (pane, at))).filter(|_| {
+                self.canvases.get(&canvas).is_some_and(|state| state.layout.window(grid).is_none())
+            });
         if let Some(source) = self.canvases.get_mut(&from) {
             source.layout.remove(grid);
         }
@@ -2253,7 +2323,13 @@ impl Editor {
             from,
             vec![DrawCommand::Window { grid_id: grid, command: WindowDrawCommand::Close }],
         );
-        let moved = self.canvas_mut(canvas).layout.adopt(window, grid);
+        let moved = match target {
+            Some((pane, at)) => {
+                let edge = self.edge_at(canvas, pane, at);
+                self.canvas_mut(canvas).layout.split(pane, window, grid, edge)
+            }
+            None => self.canvas_mut(canvas).layout.adopt(window, grid),
+        };
         if !moved {
             return false;
         }
@@ -2364,7 +2440,15 @@ impl Editor {
                 let Some(grid) = self.current_grid else {
                     return;
                 };
-                self.move_to_canvas(grid, canvas);
+                self.move_to_canvas(grid, canvas, None);
+            }
+            EditorCommand::TabDropOnWindow { window, buffer, canvas, at } => {
+                // Another pane of this window takes the tab whole, as any drop on a pane does;
+                // its own pane is a place on its strip, and the cell is that place.
+                match self.pane_at(canvas, at) {
+                    Some(pane) if pane != window => self.move_tab(window, buffer, pane, u64::MAX),
+                    _ => self.move_tab(window, buffer, window, at.0.max(0.0) as u64),
+                }
             }
             EditorCommand::MoveTabToCanvas { window, buffer, canvas, at } => {
                 // The tab is named by the buffer it shows, so nothing here has to map a
@@ -2447,8 +2531,10 @@ impl Editor {
                 let list = self.tabs.get(&window).cloned().unwrap_or_default();
                 if list.len() <= 1 {
                     // The group has nothing else to show: the window itself is what goes,
-                    // and its canvas is left empty and closed like any other move.
-                    self.move_to_canvas(grid, canvas);
+                    // and its canvas is left empty and closed like any other move. The
+                    // window was torn off, not dropped anywhere, so it takes the whole of
+                    // the canvas it was given.
+                    self.move_to_canvas(grid, canvas, None);
                     return;
                 }
                 // The tab leaves this group, and the group shows its neighbour while the
@@ -2460,11 +2546,11 @@ impl Editor {
                 };
                 send_ui(ParallelCommand::SplitWindow { window, buffer, canvas }, &handler);
             }
-            EditorCommand::MoveWindowToCanvas { window, canvas } => {
+            EditorCommand::MoveWindowToCanvas { window, canvas, at } => {
                 let Some(grid) = self.grid_of(window) else {
                     return;
                 };
-                self.move_to_canvas(grid, canvas);
+                self.move_to_canvas(grid, canvas, at);
             }
             EditorCommand::FocusCanvas { canvas } => {
                 // The command line follows the window being typed in, whether or not
@@ -2488,28 +2574,8 @@ impl Editor {
                 trace!("canvas {canvas} took the focus: making window {target} current");
                 send_ui(ParallelCommand::SetCurrentWindow { window: target }, &handler);
             }
-            EditorCommand::MergeCanvas { from, into } => {
-                let grids: Vec<(u64, u64)> = self
-                    .canvases
-                    .get(&from)
-                    .map(|state| {
-                        state
-                            .layout
-                            .leaves()
-                            .into_iter()
-                            .map(|leaf| (leaf.grid, leaf.window))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                for (grid, window) in grids {
-                    if let Some(source) = self.canvases.get_mut(&from) {
-                        source.layout.remove(grid);
-                    }
-                    self.canvas_mut(into).layout.adopt(window, grid);
-                    self.canvas_of_grid.insert(grid, into);
-                }
-                self.drop_canvas(from);
-                self.apply_layout();
+            EditorCommand::MergeTabsIntoCanvas { from, into } => {
+                self.merge_tabs_into_canvas(from, into);
             }
             EditorCommand::DismissMessages => {
                 if self.ext_windows && self.messages.paging() {
@@ -2661,19 +2727,34 @@ impl Editor {
     /// Acts on the release that ends a press on the tab strip over `window`.
     ///
     /// The tabs were drawn here, so which buffer a cell belongs to comes from the runs the
-    /// last draw recorded. A press on a tab's close glyph closes that tab wherever the button
-    /// was let go. A release on the tab that was pressed picks it, on another tab of the same
+    /// last draw recorded. A press on a tab's close glyph that comes up on that same tab
+    /// closes it. A release on the tab that was pressed picks it, on another tab of the same
     /// strip reorders the tab there, on another strip of the same OS window moves it to that
-    /// group, and anywhere else — the text, off the window — drops it nowhere.
-    fn handle_tab_release(&mut self, window: u64, from: u64, to: Option<(u64, u64)>) {
+    /// group, and on a pane — its strip or its text — moves it to the group that pane shows.
+    /// Its own pane, and off the window, drops it nowhere.
+    fn handle_tab_release(
+        &mut self,
+        window: u64,
+        from: u64,
+        to: Option<(u64, u64)>,
+        at: GridPos<f32>,
+    ) {
         let Some(run) = self.tab_run_at(window, from) else {
             return;
         };
-        if run.close.is_some_and(|(start, end)| start <= from && from < end) {
+        if closes_on_release(run, from, window, to) {
             self.close_tab(window, run.buffer);
             return;
         }
         let Some((strip, column)) = to else {
+            // Let go of over a pane rather than over a strip: the tab joins that pane's
+            // group, at the end of its list, which is the rule a drop from another OS window
+            // already follows. Its own pane is where it already is.
+            let target =
+                self.canvas_holding(window).and_then(|canvas| self.pane_at(canvas, (at.x, at.y)));
+            if let Some(target) = target.filter(|target| *target != window) {
+                self.move_tab(window, run.buffer, target, u64::MAX);
+            }
             return;
         };
         if strip == window && self.tab_at_column(window, column) == Some(run.buffer) {
@@ -2683,16 +2764,12 @@ impl Editor {
         self.move_tab(window, run.buffer, strip, column);
     }
 
-    /// Runs a key the client took for the strip against the group on `canvas`.
+    /// Runs a strip request Nvim named, against the strip of the window it names.
     ///
-    /// The group is the one the canvas is working in, which is where the keyboard is: a
-    /// canvas is one OS window, and the cursor was last in that group.
-    fn handle_tab_command(&mut self, canvas: u64, command: TabCommand) {
-        let Some(window) =
-            self.canvases.get(&canvas).and_then(|canvas| canvas.layout.focus_target())
-        else {
-            return;
-        };
+    /// Nothing about this is a key the client took: Nvim says what the user asked for — a
+    /// mapping, or a gesture the client reported through it — and the order, the selection and
+    /// the buffers are the client's, so this is where it happens.
+    fn handle_tab_command(&mut self, window: u64, command: TabCommand) {
         let list = self.tabs.get(&window).cloned().unwrap_or_default();
         let Some(current) = self.tab_current.get(&window).copied() else {
             return;
@@ -2718,7 +2795,81 @@ impl Editor {
                 }
             }
             TabCommand::Close => self.close_tab(window, current),
+            TabCommand::Detach => self.detach_tab(window, current),
+            TabCommand::Move { canvas, forward } => {
+                self.move_tab_along(window, current, canvas, forward);
+            }
         }
+    }
+
+    /// Asks for an OS window of its own for the tab `window` shows.
+    ///
+    /// A last tab alone on its canvas is not detached: the tear-off moves the window itself,
+    /// so the OS window the tab is in would be closed and another opened where the window
+    /// layer puts it, which looks like the window jumping for no reason. What is left behind
+    /// keeps this answer for the drag too.
+    fn detach_tab(&mut self, window: u64, buffer: u64) {
+        let canvas = self.canvas_id_of_window(window);
+        let last_of_group = self.tabs.get(&window).is_none_or(|list| list.len() <= 1);
+        let alone_on_canvas =
+            self.canvases.get(&canvas).is_some_and(|state| state.layout.leaves().len() <= 1);
+        if last_of_group && alone_on_canvas {
+            return;
+        }
+        trace!("detaching tab {buffer} of window {window}");
+        let _ = self
+            .event_loop_proxy
+            .send_event(EventPayload::all(UserEvent::TearOffTab { window, buffer }));
+    }
+
+    /// Moves the tab `window` shows to another group: the next window of its canvas, or the
+    /// next OS window's.
+    ///
+    /// Both wrap, so a canvas of two windows and a session of two OS windows have somewhere to
+    /// go in either direction. The tab lands at the end of the strip that takes it, the way a
+    /// tab dropped on that group with the pointer does, and a move that names the group the tab
+    /// is already in does nothing.
+    fn move_tab_along(&mut self, window: u64, buffer: u64, canvas: bool, forward: bool) {
+        let target = if canvas {
+            self.neighbor_canvas(window, forward)
+        } else {
+            self.neighbor_window(window, forward)
+        };
+        if let Some(target) = target.filter(|target| *target != window) {
+            self.move_tab(window, buffer, target, u64::MAX);
+        }
+    }
+
+    /// The window the next group along would be showing, in the canvas `window` is on.
+    ///
+    /// The order is the one the layout draws in, which is the order of a `:wincmd w`: the tree
+    /// walked left to right, top to bottom.
+    fn neighbor_window(&mut self, window: u64, forward: bool) -> Option<u64> {
+        let canvas = self.canvas_id_of_window(window);
+        let holders = self.canvases.get(&canvas)?.layout.leaves();
+        let at = holders.iter().position(|leaf| leaf.window == window)?;
+        let count = holders.len();
+        let next = if forward { (at + 1) % count } else { (at + count - 1) % count };
+        holders.get(next).map(|leaf| leaf.window)
+    }
+
+    /// The window the next OS window along would be showing.
+    ///
+    /// A canvas is the client's, and the id order is the order they were made in: the oldest
+    /// OS window is the first, which is where "the next one" starts counting from.
+    fn neighbor_canvas(&mut self, window: u64, forward: bool) -> Option<u64> {
+        let canvas = self.canvas_id_of_window(window);
+        let ids: Vec<u64> = self.canvases.keys().copied().collect();
+        let at = ids.iter().position(|id| *id == canvas)?;
+        let count = ids.len();
+        // One OS window has no next one, and wrapping onto itself would move nothing anyway:
+        // saying so keeps the caller from asking.
+        if count <= 1 {
+            return None;
+        }
+        let next = if forward { (at + 1) % count } else { (at + count - 1) % count };
+        let state = self.canvases.get(&ids[next])?;
+        state.layout.focus_target()
     }
 
     /// Switches `window` to `buffer`, unless it already shows it.
@@ -2806,6 +2957,78 @@ impl Editor {
         self.tabs.remove(&from);
         self.tab_current.remove(&from);
         self.draw_tabs_now();
+    }
+
+    /// Takes the tabs of every window on `from` onto the first window of `into`.
+    ///
+    /// This is what closing an OS window does: its panes are not rearranged onto the window
+    /// that is left — nobody arranged them there — they go away, and the buffers they showed
+    /// stay open as tabs of the group that survives. The group that takes them is the oldest
+    /// split of the canvas that is left, the same one for every tab, so a window closed with a
+    /// 2x2 of panes contributes four strips' worth of tabs to one strip.
+    ///
+    /// A buffer the surviving group already has is not added twice, and the group ends up
+    /// showing the first tab that came from the closed window, so what was just closed is what
+    /// is on screen afterwards.
+    fn merge_tabs_into_canvas(&mut self, from: u64, into: u64) {
+        let panes: Vec<u64> = self
+            .canvases
+            .get(&from)
+            .map(|state| state.layout.leaves().iter().map(|leaf| leaf.window).collect())
+            .unwrap_or_default();
+        if panes.is_empty() {
+            // Nothing on it was showing anything: there is no tab to keep.
+            self.drop_canvas(from);
+            self.apply_layout();
+            return;
+        }
+        // The oldest split of the canvas that is left: the first leaf its tree holds, which is
+        // where a canvas that was never arranged keeps its only window.
+        let target = self
+            .canvases
+            .get(&into)
+            .and_then(|state| state.layout.leaves().first().map(|leaf| leaf.window));
+        let Some(target) = target else {
+            // The canvas taking them has no window to put a tab on, which a canvas with a size
+            // always has; dropping `from` keeps the windows it had rather than losing them.
+            trace!("canvas {into} has no window to take the tabs of canvas {from}");
+            return;
+        };
+
+        let mut first_merged: Option<u64> = None;
+        for window in panes {
+            let list = self.tabs.get(&window).cloned().unwrap_or_default();
+            for buffer in list {
+                let taken = self.tabs.entry(target).or_default();
+                if !taken.contains(&buffer) {
+                    taken.push(buffer);
+                }
+                first_merged.get_or_insert(buffer);
+            }
+            // The pane goes with the OS window it was drawn in. Its tabs are on the surviving
+            // strip already, so the window can be closed before anything is drawn again.
+            self.tabs.remove(&window);
+            self.tab_current.remove(&window);
+            self.tab_runs.remove(&window);
+            if let Some(handler) = get_active_handler() {
+                send_ui(ParallelCommand::CloseWindow { window }, &handler);
+            }
+        }
+
+        if let Some(buffer) = first_merged
+            && let Some(handler) = get_active_handler()
+        {
+            send_ui(ParallelCommand::SetWindowBuffer { window: target, buffer }, &handler);
+        }
+        self.draw_tabs_now();
+        // The canvas is not dropped here. Its windows are being closed by Neovim, and that
+        // report is what takes each leaf off the tree and the canvas away with the last one
+        // (`close_window`): dropping it first would leave the grids unmapped while Neovim still
+        // lists their windows as tiled, and the frame check would put them back as strays.
+        trace!(
+            "canvas {from} closing: tabs merged onto window {target} of canvas {into}, {} kept",
+            self.tabs.get(&target).map(|tabs| tabs.len()).unwrap_or_default()
+        );
     }
 
     /// Where a tab dropped at `column` of `window`'s strip lands, once `moving` is taken out.
@@ -3747,6 +3970,9 @@ impl Editor {
     /// other strip this client retires: closing alone leaves the pixels, because nothing
     /// below the strip repaints them.
     fn end_tab_pill(&mut self) {
+        // The outline of the pane the tab would land in was about this drag: the tab has
+        // been let go of, or the drag was lost, and either way there is nothing it points at.
+        self.hide_tab_drop();
         if self.tab_pill.take().is_none() {
             return;
         }
@@ -5075,6 +5301,30 @@ struct Drift {
     missing: Vec<(u64, u64)>,
 }
 
+/// The side of `rect` that `at` is nearest, in cells.
+///
+/// A window dropped on a pane takes the part of it the pointer was in, so the gesture's own
+/// answer is the side the point is closest to: a drop near the left edge lands left of the pane
+/// rather than after it. Both axes are measured in shares of the pane, so a pane that is wide
+/// and short is not won by its short sides.
+fn nearest_edge(rect: GridRect<u64>, at: (f32, f32)) -> Edge {
+    let x = (at.0.max(0.0) as u64).clamp(rect.min.x, rect.max.x);
+    let y = (at.1.max(0.0) as u64).clamp(rect.min.y, rect.max.y);
+    // A pane's last row and column belong to it: `max` is one past it.
+    let width = (rect.max.x - rect.min.x).max(1) as f32;
+    let height = (rect.max.y - rect.min.y).max(1) as f32;
+    let distances = [
+        (Edge::Left, (x - rect.min.x) as f32 / width),
+        (Edge::Right, rect.max.x.saturating_sub(x) as f32 / width),
+        (Edge::Above, (y - rect.min.y) as f32 / height),
+        (Edge::Below, rect.max.y.saturating_sub(y) as f32 / height),
+    ];
+    distances
+        .into_iter()
+        .min_by(|(_, left), (_, right)| left.total_cmp(right))
+        .map_or(Edge::Right, |(edge, _)| edge)
+}
+
 fn layout_drift(leaves: &[Leaf], server_tiled: &HashMap<u64, u64>) -> Drift {
     Drift {
         stray: leaves
@@ -5386,6 +5636,56 @@ mod tests {
         let (list, runs) = strip_of(&[1, 2, 3]);
         // Nothing drawn past cell 27, which is where the strip's tabs stop.
         assert_eq!(2, drop_index(&list, &runs, 40, 1));
+    }
+
+    #[test]
+    fn a_press_on_the_close_glyph_closes_it_where_it_came_up() {
+        let (_, runs) = strip_of(&[1, 2]);
+        // The glyph of the second tab is cells 16 and 17, and the tab runs to 17.
+        assert!(closes_on_release(runs[1], 16, 7, Some((7, 17))));
+        // A button that drifts off the glyph and comes up on the same tab still closes it:
+        // the tab is the button, and a cell of slop inside it is not a drag.
+        assert!(closes_on_release(runs[1], 16, 7, Some((7, 10))));
+    }
+
+    #[test]
+    fn a_press_on_the_close_glyph_let_go_elsewhere_moves_instead() {
+        let (_, runs) = strip_of(&[1, 2]);
+        // Over another tab of the same strip, over another strip, and over a pane: all of
+        // them are drags, and a drag that closed the tab would hide the buffer it carried.
+        assert!(!closes_on_release(runs[1], 16, 7, Some((7, 2))));
+        assert!(!closes_on_release(runs[1], 16, 7, Some((8, 17))));
+        assert!(!closes_on_release(runs[1], 16, 7, None));
+        // Off the glyph is not a close at all, wherever the button came up.
+        assert!(!closes_on_release(runs[1], 10, 7, Some((7, 10))));
+    }
+
+    /// A pane 8 cells wide and 6 tall, starting at (10, 2).
+    fn pane() -> GridRect<u64> { GridRect::from_min_max((10, 2), (18, 8)) }
+
+    #[test]
+    fn a_window_dropped_near_a_side_of_a_pane_takes_that_side() {
+        assert_eq!(Edge::Left, nearest_edge(pane(), (10.0, 5.0)));
+        assert_eq!(Edge::Right, nearest_edge(pane(), (17.0, 5.0)));
+        assert_eq!(Edge::Above, nearest_edge(pane(), (14.0, 2.0)));
+        assert_eq!(Edge::Below, nearest_edge(pane(), (14.0, 7.0)));
+    }
+
+    #[test]
+    fn the_middle_of_a_pane_is_won_by_the_side_it_is_nearest() {
+        // Three cells in from the left of eight is nearer the left than the right.
+        assert_eq!(Edge::Left, nearest_edge(pane(), (13.0, 5.0)));
+        // One cell short of the right edge is nearer the right.
+        assert_eq!(Edge::Right, nearest_edge(pane(), (16.0, 5.0)));
+    }
+
+    #[test]
+    fn a_point_past_a_pane_measures_from_the_edge_it_is_past() {
+        // A drop outside the pane cannot be nearer the side it went past.
+        assert_eq!(Edge::Left, nearest_edge(pane(), (-40.0, 5.0)));
+        assert_eq!(Edge::Right, nearest_edge(pane(), (400.0, 5.0)));
+        assert_eq!(Edge::Above, nearest_edge(pane(), (14.0, -40.0)));
+        assert_eq!(Edge::Below, nearest_edge(pane(), (14.0, 400.0)));
     }
 
     #[test]

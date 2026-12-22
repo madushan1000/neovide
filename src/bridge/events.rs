@@ -278,18 +278,27 @@ impl TabLabel {
     pub fn gone(&self) -> bool { self.name.is_empty() && !self.tab }
 }
 
-/// What a key the client took for the tab strip asks for, on the group a canvas shows.
+/// What a `win_tab` request asks of the strip of the window it names.
 ///
-/// Not a server event: the tab list is the client's, so walking it, picking from it and
-/// closing out of it all happen here.
+/// The tab list is the client's, so walking it, picking from it, closing out of it, moving a
+/// tab to another group and tearing one off all happen here. Nvim names the request — which is
+/// what makes a strip gesture bindable — and the client is the only one that can carry it out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TabCommand {
     Next,
     Previous,
-    /// The tab at that position, counted from one as the numbered keys are.
+    /// The tab at that position, counted from one as `:tabnext {count}` is.
     Select(u64),
-    /// Closes the tab the group shows, which is a close glyph's job done from the keyboard.
+    /// Closes the tab the window shows, which is a close glyph's job done from a key.
     Close,
+    /// The tab the window shows, into an OS window of its own.
+    Detach,
+    /// The tab the window shows, into another group: another OS window when `canvas` is set,
+    /// and the next window of this one's layout when it is not.
+    Move {
+        canvas: bool,
+        forward: bool,
+    },
 }
 
 #[derive(Clone, Debug, AsRefStr)]
@@ -637,12 +646,17 @@ pub enum RedrawEvent {
     ///
     /// `from` is the cell the tab was pressed at, which is the tab that moved. `to` is the
     /// strip and cell the button was let go over, when that was a strip at all: the same
-    /// group is a reorder, another group in the same OS window is a move, and no strip at
-    /// all drops the tab nowhere.
+    /// group is a reorder, and another group in the same OS window is a move.
+    ///
+    /// `at` is where the button came up, in canvas cells, which is what says which group
+    /// takes the tab when it was let go of over a pane rather than over its strip. A tab
+    /// dropped on a pane joins that group, the same rule a drop from another OS window
+    /// follows; dropping it back on its own pane moves nothing.
     TabRelease {
         window: u64,
         from: u64,
         to: Option<(u64, u64)>,
+        at: GridPos<f32>,
     },
     /// Window `window` now shows `buffer`, from `win_buffer`.
     ///
@@ -673,9 +687,10 @@ pub enum RedrawEvent {
         buffer: u64,
         label: TabLabel,
     },
-    /// A key the client took for the tab strip, to be run against the group on `canvas`.
-    TabCommand {
-        canvas: u64,
+    /// The user asked for something on `window`'s tab strip, from `nvim_ui_tab_next()` and
+    /// the rest. The strip is the client's, so the request is the client's to carry out.
+    WinTab {
+        window: u64,
         command: TabCommand,
     },
 }
@@ -1249,6 +1264,34 @@ fn parse_buf_tab(arguments: Vec<Value>) -> Result<RedrawEvent> {
     })
 }
 
+/// The action a `win_tab` request carries, as the client understands it.
+///
+/// An action this client does not know is not a reason to fail the batch: a newer Nvim may
+/// name something it has never heard of, and the strip is still drawn from what did arrive.
+fn parse_tab_command(action: &str, position: u64) -> Result<TabCommand> {
+    match action {
+        "next" => Ok(TabCommand::Next),
+        "previous" => Ok(TabCommand::Previous),
+        "select" => Ok(TabCommand::Select(position)),
+        "close" => Ok(TabCommand::Close),
+        "detach" => Ok(TabCommand::Detach),
+        "move-next-window" => Ok(TabCommand::Move { canvas: false, forward: true }),
+        "move-previous-window" => Ok(TabCommand::Move { canvas: false, forward: false }),
+        "move-next-canvas" => Ok(TabCommand::Move { canvas: true, forward: true }),
+        "move-previous-canvas" => Ok(TabCommand::Move { canvas: true, forward: false }),
+        other => Err(ParseError::Format(format!("unknown tab action: {other}"))),
+    }
+}
+
+fn parse_win_tab(arguments: Vec<Value>) -> Result<RedrawEvent> {
+    let [window, action, position] = extract_values(arguments)?;
+
+    Ok(RedrawEvent::WinTab {
+        window: parse_handle_u64(window)?,
+        command: parse_tab_command(&parse_string(action)?, parse_u64(position)?)?,
+    })
+}
+
 fn parse_win_pos(win_pos_arguments: Vec<Value>) -> Result<RedrawEvent> {
     let [grid, window, start_row, start_column, width, height] = extract_values(win_pos_arguments)?;
 
@@ -1539,6 +1582,7 @@ pub fn parse_redraw_event(event_value: Value) -> Result<Vec<RedrawEvent>> {
             "win_buffer" => Some(parse_win_buffer(event_parameters)),
             "tabline" => Some(parse_tabline(event_parameters)),
             "buf_tab" => Some(parse_buf_tab(event_parameters)),
+            "win_tab" => Some(parse_win_tab(event_parameters)),
             "win_viewport" => Some(parse_win_viewport(event_parameters)),
             "win_viewport_margins" => Some(parse_win_viewport_margins(event_parameters)),
             "cmdline_show" => Some(parse_cmdline_show(event_parameters)),
@@ -1615,6 +1659,7 @@ mod tests {
     use super::MessageKind;
     use super::RedrawEvent;
     use super::StatuslineRun;
+    use super::TabCommand;
     use super::TabLabel;
     use super::WindowLayoutRequest;
     use super::parse_msg_show;
@@ -1705,6 +1750,35 @@ mod tests {
             [RedrawEvent::WinSeparator { window: 1001, attribute: 7, fill }]
                 if fill == "\u{2551}"
         ));
+    }
+
+    #[test]
+    fn parses_a_strip_request() {
+        // The strip is the client's, so the request names what the user asked for and leaves
+        // the carrying out here: every action Nvim can name has to arrive as the gesture it
+        // stands for, or a bound key would do nothing.
+        let request = |action: &str, position: u64| {
+            layout_event(
+                "win_tab",
+                vec![Value::from(1001), Value::from(action), Value::from(position)],
+            )
+        };
+        for (action, command) in [
+            ("next", TabCommand::Next),
+            ("previous", TabCommand::Previous),
+            ("select", TabCommand::Select(3)),
+            ("close", TabCommand::Close),
+            ("detach", TabCommand::Detach),
+            ("move-next-window", TabCommand::Move { canvas: false, forward: true }),
+            ("move-previous-window", TabCommand::Move { canvas: false, forward: false }),
+            ("move-next-canvas", TabCommand::Move { canvas: true, forward: true }),
+            ("move-previous-canvas", TabCommand::Move { canvas: true, forward: false }),
+        ] {
+            assert!(
+                matches!(request(action, 3).as_slice(), [RedrawEvent::WinTab { window: 1001, command: got }] if got == &command),
+                "action {action} did not arrive as {command:?}"
+            );
+        }
     }
 
     #[test]

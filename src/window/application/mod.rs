@@ -862,6 +862,9 @@ impl ApplicationHandler<EventPayload> for Application {
             UserEvent::PopoutWindow { window } => {
                 self.window_wrapper.popout_window(window);
             }
+            UserEvent::TearOffTab { window, buffer } => {
+                self.window_wrapper.tear_off_tab(window, buffer);
+            }
             UserEvent::CanvasGranted { canvas, use_for } => {
                 self.window_wrapper.grant_canvas(event_loop, &self.proxy, canvas, use_for);
                 self.sync_render_states();

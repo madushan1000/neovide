@@ -176,6 +176,15 @@ pub enum UserEvent {
     CanvasEmptied {
         canvas: u64,
     },
+    /// Opens an OS window of its own for the tab showing `buffer` in `window`'s strip.
+    ///
+    /// What a strip request asks for (`nvim_ui_tab_detach()`), which is the drag's tear-off
+    /// without a pointer: the editor knows the strip, and the OS window is the window layer's,
+    /// so it asks for one rather than making it.
+    TearOffTab {
+        window: u64,
+        buffer: u64,
+    },
     /// The compositor is asked to carry the window a statusline press is dragging.
     ///
     /// A press on a statusline that leaves its OS window moves that window to the one it is
