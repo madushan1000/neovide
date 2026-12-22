@@ -92,8 +92,11 @@ pub struct CmdLineSettings {
     #[arg(long = "no-multigrid", env = "NEOVIDE_NO_MULTIGRID", value_parser = FalseyValueParser::new())]
     pub no_multi_grid: bool,
 
-    /// Ask Neovim for client-owned window layout (|ui-ext-windows|). EXPERIMENTAL
-    #[arg(long = "ext-windows", env = "NEOVIDE_EXT_WINDOWS", value_parser = FalseyValueParser::new())]
+    /// Own the window layout (|ui-ext-windows|): the client draws the chrome and the tab strip.
+    /// On by default. A Neovim that does not offer the extension is attached as a plain grid
+    /// client instead, so this only needs saying to turn it off.
+    #[arg(long = "ext-windows", env = "NEOVIDE_EXT_WINDOWS", default_value_t = true, num_args = 0..=1,
+          default_missing_value = "true", value_parser = FalseyValueParser::new())]
     pub ext_windows: bool,
 
     /// Which mouse cursor icon to use
@@ -470,6 +473,37 @@ mod tests {
     use scoped_env::ScopedEnv;
 
     use super::*;
+
+    fn ext_windows_for(args: &[&str]) -> bool {
+        let settings = Settings::new();
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        handle_command_line_arguments(args, &settings).expect("Could not parse arguments");
+        settings.get::<CmdLineSettings>().ext_windows
+    }
+
+    #[test]
+    fn test_ext_windows_is_the_default() {
+        let _env = ScopedEnv::remove("NEOVIDE_EXT_WINDOWS");
+        assert_eq!(ext_windows_for(&["neovide"]), true);
+    }
+
+    #[test]
+    fn test_ext_windows_still_said_as_a_bare_flag() {
+        let _env = ScopedEnv::remove("NEOVIDE_EXT_WINDOWS");
+        assert_eq!(ext_windows_for(&["neovide", "--ext-windows"]), true);
+    }
+
+    #[test]
+    fn test_ext_windows_can_be_turned_off() {
+        let _env = ScopedEnv::remove("NEOVIDE_EXT_WINDOWS");
+        assert_eq!(ext_windows_for(&["neovide", "--ext-windows=false"]), false);
+    }
+
+    #[test]
+    fn test_ext_windows_can_be_turned_off_by_the_environment() {
+        let _env = ScopedEnv::set("NEOVIDE_EXT_WINDOWS", "0");
+        assert_eq!(ext_windows_for(&["neovide"]), false);
+    }
 
     #[test]
     fn test_neovim_passthrough() {

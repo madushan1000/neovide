@@ -302,64 +302,105 @@ async fn create_neovim_session(
         handler.send_redraw_event(RedrawEvent::NeovimSessionStarted);
     }
 
-    let mut options = UiAttachOptions::new();
-    options.set_linegrid_external(true);
-    options.set_multigrid_external(!cmdline_settings.no_multi_grid);
-    options.set_rgb(true);
-    if capture_startup_messages {
-        // Temporarily externalize messages so startup errors before the first grid update are not
-        // lost behind a hit-enter prompt. After the first rendered batch, we restore nvim's
-        // message/cmdline screen space and replay the captured messages.
-        // See https://github.com/neovide/neovide/issues/3499
-        options.set_messages_external(true);
-    }
-
-    #[cfg(target_os = "macos")]
-    options.set_hlstate_external(true);
-
-    if cmdline_settings.ext_windows {
-        // The chrome is the client's, so both the command line and the messages are
-        // handed over whole: Neovim sends `cmdline_show`/`cmdline_pos`/`cmdline_hide` and
-        // `msg_show`/`msg_clear`/`msg_showcmd` and draws none of it. Paired with
-        // `'cmdheight'` 0 (which `ext_messages` sets itself) this is also what stops
-        // Neovim putting its `'ruler'` on the row the client draws in.
-        options.set_cmdline_external(true);
-        options.set_messages_external(true);
-    }
-
-    // We can close the handle here, as Neovim already owns it
+    // We can close the stdin handle here, as Neovim already owns it. It is taken once, before
+    // the options are built, because a refused layout is attached again with a second map.
     #[cfg(not(target_os = "windows"))]
-    if let Some(fd) = session.stdin_fd.take() {
+    let stdin_fd = session.stdin_fd.take().and_then(|fd| {
         use rustix::fd::AsRawFd;
-        if let Ok(fd) = fd.as_raw_fd().try_into() {
+        fd.as_raw_fd().try_into().ok()
+    });
+
+    // The options an attach carries. `layout` is the client-owned one: `ext_windows`, plus the
+    // whole command line and message stream, which the client then draws itself.
+    let attach_options = |layout: bool| {
+        let mut options = UiAttachOptions::new();
+        options.set_linegrid_external(true);
+        options.set_multigrid_external(!cmdline_settings.no_multi_grid);
+        options.set_rgb(true);
+        if capture_startup_messages {
+            // Temporarily externalize messages so startup errors before the first grid update are
+            // not lost behind a hit-enter prompt. After the first rendered batch, we restore
+            // nvim's message/cmdline screen space and replay the captured messages.
+            // See https://github.com/neovide/neovide/issues/3499
+            options.set_messages_external(true);
+        }
+
+        #[cfg(target_os = "macos")]
+        options.set_hlstate_external(true);
+
+        if layout {
+            // The chrome is the client's, so both the command line and the messages are
+            // handed over whole: Neovim sends `cmdline_show`/`cmdline_pos`/`cmdline_hide` and
+            // `msg_show`/`msg_clear`/`msg_showcmd` and draws none of it. Paired with
+            // `'cmdheight'` 0 (which `ext_messages` sets itself) this is also what stops
+            // Neovim putting its `'ruler'` on the row the client draws in.
+            options.set_cmdline_external(true);
+            options.set_messages_external(true);
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        if let Some(fd) = stdin_fd {
             options.set_stdin_fd(fd);
         }
-    }
+
+        let mut map = options.to_value_map();
+        if layout {
+            // |ui-ext-windows| postdates the `nvim-rs` release Neovide builds against, and
+            // `UiAttachOptions` can only carry options it knows about, so the option is added
+            // to the serialized map here. Attaching with it makes Neovim hand window geometry
+            // to us: it stops reserving rows for chrome and reports layout requests as events.
+            if let Value::Map(ref mut map) = map {
+                map.push((Value::from("ext_windows"), Value::from(true)));
+            }
+        }
+        map
+    };
 
     // Triggers loading the user config
 
     let grid_size = grid_size.map_or(DEFAULT_GRID_SIZE, |v| clamped_grid_size(&v));
-    let mut ui_options = options.to_value_map();
-    if cmdline_settings.ext_windows {
-        // |ui-ext-windows| postdates the `nvim-rs` release Neovide builds against, and
-        // `UiAttachOptions` can only carry options it knows about, so the option is added
-        // to the serialized map here. Attaching with it makes Neovim hand window geometry
-        // to us: it stops reserving rows for chrome and reports layout requests as events.
-        if let Value::Map(ref mut map) = ui_options {
-            map.push((Value::from("ext_windows"), Value::from(true)));
-        }
-    }
+    let wants_layout = cmdline_settings.ext_windows;
     let attached = session
         .neovim
         .call(
             "nvim_ui_attach",
-            call_args!(grid_size.width as i64, grid_size.height as i64, ui_options),
+            call_args!(
+                grid_size.width as i64,
+                grid_size.height as i64,
+                attach_options(wants_layout)
+            ),
         )
         .await
         .context("Could not attach ui to neovim process")?;
-    // Nvim reports a refusal (e.g. another UI already owns the layout) as an error value,
-    // so surface it instead of running as an attached-but-not-attached UI.
-    attached.map_err(|err| anyhow::anyhow!("nvim_ui_attach failed: {err}"))?;
+    // Nvim reports a refusal as an error value: an option it does not know, or a layout another
+    // UI already owns. Asking for the layout is the default, so neither is fatal — attach again
+    // as the plain grid client this was before the extension existed, and say why the strip is
+    // missing rather than dying on a key the user has not bound yet.
+    match attached {
+        Ok(_) => {}
+        Err(err) if wants_layout => {
+            log::warn!(
+                "Neovim refused the client-owned layout ({err}); attaching as a plain grid client"
+            );
+            let plain = session
+                .neovim
+                .call(
+                    "nvim_ui_attach",
+                    call_args!(
+                        grid_size.width as i64,
+                        grid_size.height as i64,
+                        attach_options(false)
+                    ),
+                )
+                .await
+                .context("Could not attach ui to neovim process")?;
+            plain.map_err(|err| anyhow::anyhow!("nvim_ui_attach failed: {err}"))?;
+            let mut cmdline = settings.get::<CmdLineSettings>();
+            cmdline.ext_windows = false;
+            settings.set::<CmdLineSettings>(&cmdline);
+        }
+        Err(err) => return Err(anyhow::anyhow!("nvim_ui_attach failed: {err}")),
+    }
 
     #[cfg(target_os = "macos")]
     ui_commands::mark_file_drop_handler_ready();
